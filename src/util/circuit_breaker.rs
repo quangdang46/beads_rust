@@ -400,7 +400,11 @@ impl PersistentCircuitBreaker {
         let mut inner = self.inner.lock().unwrap();
         let old_state = inner.state();
         inner.record_failure();
-        if inner.state() != old_state {
+        // Persist on state transitions AND while Open: `record_failure` in
+        // the Open state only extends `last_tripped_at` (cooldown window),
+        // which is invisible to a state-only comparison but must survive
+        // restarts or the cooldown silently resets.
+        if inner.state() != old_state || inner.state() == CircuitState::Open {
             self.write_state(&inner);
         }
     }

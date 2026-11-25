@@ -1103,7 +1103,6 @@ const fn needs_write_lock(cmd: &Commands) -> bool {
         | Commands::Where
         | Commands::Sync(_)
         | Commands::Init { .. }
-        | Commands::Doctor(_)
         | Commands::Template { .. }
         | Commands::Admin { .. }
         | Commands::Prime(_)
@@ -1118,6 +1117,20 @@ const fn needs_write_lock(cmd: &Commands) -> bool {
         // with other DB openers under `--allow-stale`/`--no-auto-import`.
         | Commands::Mol { .. }
         | Commands::Sql(_) => true,
+        // Only the mutating doctor paths need `.write.lock`: `--repair`,
+        // `--repair-indexes`, and `doctor undo` (restores backups). Read-only
+        // doctor runs — the flat diagnostic and the `capabilities`,
+        // `robot-docs`, `health`, `ls`, `explain` subcommands — must not
+        // queue behind writers, or `br doctor health` cannot meet its
+        // <200 ms liveness contract.
+        Commands::Doctor(args) => {
+            args.repair
+                || args.repair_indexes
+                || matches!(
+                    args.subcommand,
+                    Some(beads_rust::cli::DoctorSubcommand::Undo(_))
+                )
+        }
         Commands::Config { command } => !matches!(
             command,
             beads_rust::cli::ConfigCommands::Path | beads_rust::cli::ConfigCommands::Edit
@@ -2155,14 +2168,26 @@ mod tests {
 
     #[test]
     fn doctor_requires_write_lock_before_live_inspection() {
+        // Read-only doctor runs must NOT queue behind writers (the flat
+        // diagnostic and the read-only subcommands meet a <200 ms liveness
+        // contract); only the mutating paths serialize via `.write.lock`.
         let inspect = Cli::parse_from(["br", "doctor"]).command;
+        let health = Cli::parse_from(["br", "doctor", "health"]).command;
         let repair = Cli::parse_from(["br", "doctor", "--repair"]).command;
+        let repair_indexes = Cli::parse_from(["br", "doctor", "--repair-indexes"]).command;
+        let undo = Cli::parse_from(["br", "doctor", "undo", "latest"]).command;
 
         assert!(
-            needs_write_lock(&inspect),
-            "`br doctor` copies/probes the live DB family and must serialize via .write.lock"
+            !needs_write_lock(&inspect),
+            "read-only `br doctor` must not require .write.lock"
         );
+        assert!(!needs_write_lock(&health));
         assert!(needs_write_lock(&repair));
+        assert!(needs_write_lock(&repair_indexes));
+        assert!(
+            needs_write_lock(&undo),
+            "`br doctor undo` restores backups and must serialize via .write.lock"
+        );
     }
 
     #[test]

@@ -65,7 +65,18 @@ fn execute_inner(args: &CountArgs, ctx: &OutputContext, storage: &SqliteStorage)
         include_deferred: true,
         ..ListFilters::default()
     };
-    let statuses = parse_trimmed_values(&args.status)?;
+    // `--status all` is a common convention for "no status filter"; without
+    // this it parses to `Status::Custom("all")` and silently matches nothing
+    // (same handling as `br list`).
+    let status_all = args
+        .status
+        .iter()
+        .any(|s| s.trim().eq_ignore_ascii_case("all"));
+    let statuses = if status_all {
+        Vec::new()
+    } else {
+        parse_trimmed_values(&args.status)?
+    };
     let types = parse_trimmed_values(&args.types)?;
     let priorities = parse_trimmed_values(&args.priority)?;
 
@@ -87,7 +98,8 @@ fn execute_inner(args: &CountArgs, ctx: &OutputContext, storage: &SqliteStorage)
 
     filters.assignee.clone_from(&args.assignee);
     filters.unassigned = args.unassigned;
-    filters.include_closed = filters.include_closed || args.include_closed;
+    // `--status all` mirrors `br list`: it means every status, closed included.
+    filters.include_closed = filters.include_closed || args.include_closed || status_all;
     filters.include_templates = args.include_templates;
     filters.title_contains.clone_from(&args.title_contains);
 

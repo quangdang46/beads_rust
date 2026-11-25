@@ -211,11 +211,14 @@ pub fn format_type_badge_colored(issue_type: &IssueType, use_color: bool) -> Str
     let colored = match issue_type {
         IssueType::Bug => label.as_str().red().to_string(),
         IssueType::Feature => label.as_str().cyan().to_string(),
-        IssueType::Task | IssueType::Custom(_) => label,
         IssueType::Epic => label.as_str().magenta().bold().to_string(),
         IssueType::Docs | IssueType::Question => label.as_str().blue().to_string(),
         IssueType::Chore => label.as_str().grey().to_string(),
-        _ => unreachable!(),
+        // Task, Custom, and the remaining variants (Decision, Message,
+        // Molecule, Gate, Spike, Story, Milestone, Event) use the plain
+        // label — never `unreachable!()`: IssueType is non-exhaustive in
+        // practice and new variants must degrade gracefully.
+        _ => label,
     };
 
     format!("[{colored}]")

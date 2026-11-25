@@ -4411,8 +4411,15 @@ pub fn id_config_from_layer(layer: &ConfigLayer) -> IdConfig {
         .filter(|p| !p.trim().is_empty())
         .map_or_else(|| "br".to_string(), |prefix| normalize_prefix(&prefix));
 
-    let min_hash_length = parse_usize(layer, &["min_hash_length", "min-hash-length"]).unwrap_or(3);
-    let max_hash_length = parse_usize(layer, &["max_hash_length", "max-hash-length"]).unwrap_or(8);
+    // Clamp hash lengths to sane bounds: 0 would produce empty hashes
+    // (`br-`), min > max inverts the range, and huge values overflow the
+    // birthday-problem math and collision loop in `IdGenerator`.
+    let min_hash_length = parse_usize(layer, &["min_hash_length", "min-hash-length"])
+        .unwrap_or(3)
+        .clamp(1, crate::util::id::MAX_ID_HASH_LEN);
+    let max_hash_length = parse_usize(layer, &["max_hash_length", "max-hash-length"])
+        .unwrap_or(8)
+        .clamp(min_hash_length, crate::util::id::MAX_ID_HASH_LEN);
     let max_collision_prob =
         parse_f64(layer, &["max_collision_prob", "max-collision-prob"]).unwrap_or(0.25);
 
@@ -4751,32 +4758,35 @@ fn parse_bool(value: &str) -> Option<bool> {
     }
 }
 
-fn get_startup_value<'a>(layer: &'a ConfigLayer, keys: &[&str]) -> Option<&'a String> {
-    let normalized_keys: Vec<String> = keys.iter().map(|key| normalize_key(key)).collect();
-    for (key, value) in &layer.startup {
+/// Look up a value in a config map by any of the accepted key spellings.
+///
+/// Deterministic precedence: earlier spellings in `keys` win; within one
+/// spelling, the lexicographically smallest stored key wins. Without this,
+/// coexisting variants that normalize identically (e.g. `issue_prefix` and
+/// `issue-prefix` both present in the map) resolved to whichever entry
+/// `HashMap` iteration happened to yield first.
+fn get_layer_value<'a>(map: &'a HashMap<String, String>, keys: &[&str]) -> Option<&'a String> {
+    for key in keys {
         let normalized = normalize_key(key);
-        if normalized_keys
+        let mut hits: Vec<(&String, &String)> = map
             .iter()
-            .any(|candidate| candidate == &normalized)
-        {
-            return Some(value);
+            .filter(|(stored, _)| normalize_key(stored) == normalized)
+            .collect();
+        if hits.is_empty() {
+            continue;
         }
+        hits.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        return Some(hits.swap_remove(0).1);
     }
     None
 }
 
+fn get_startup_value<'a>(layer: &'a ConfigLayer, keys: &[&str]) -> Option<&'a String> {
+    get_layer_value(&layer.startup, keys)
+}
+
 fn get_value<'a>(layer: &'a ConfigLayer, keys: &[&str]) -> Option<&'a String> {
-    let normalized_keys: Vec<String> = keys.iter().map(|key| normalize_key(key)).collect();
-    for (key, value) in &layer.runtime {
-        let normalized = normalize_key(key);
-        if normalized_keys
-            .iter()
-            .any(|candidate| candidate == &normalized)
-        {
-            return Some(value);
-        }
-    }
-    None
+    get_layer_value(&layer.runtime, keys)
 }
 
 fn parse_usize(layer: &ConfigLayer, keys: &[&str]) -> Option<usize> {
@@ -6426,6 +6436,86 @@ routing:
 
         let config = id_config_from_layer(&layer);
         assert_eq!(config.prefix, "legacy");
+    }
+
+    #[test]
+    fn id_config_clamps_hash_lengths() {
+        let mut layer = ConfigLayer::default();
+        layer
+            .runtime
+            .insert("min_hash_length".to_string(), "0".to_string());
+        layer
+            .runtime
+            .insert("max_hash_length".to_string(), "0".to_string());
+        let config = id_config_from_layer(&layer);
+        assert!(config.min_hash_length >= 1);
+        assert!(config.max_hash_length >= config.min_hash_length);
+
+        // min > max is normalized instead of inverting the range.
+        let mut layer = ConfigLayer::default();
+        layer
+            .runtime
+            .insert("min_hash_length".to_string(), "30".to_string());
+        layer
+            .runtime
+            .insert("max_hash_length".to_string(), "2".to_string());
+        let config = id_config_from_layer(&layer);
+        assert!(config.min_hash_length <= config.max_hash_length);
+        assert!(config.max_hash_length <= crate::util::id::MAX_ID_HASH_LEN);
+
+        // Huge values are capped.
+        let mut layer = ConfigLayer::default();
+        layer
+            .runtime
+            .insert("max_hash_length".to_string(), usize::MAX.to_string());
+        let config = id_config_from_layer(&layer);
+        assert_eq!(config.max_hash_length, crate::util::id::MAX_ID_HASH_LEN);
+    }
+
+    #[test]
+    fn get_value_deterministic_with_coexisting_spellings() {
+        let mut layer = ConfigLayer::default();
+        layer
+            .runtime
+            .insert("issue_prefix".to_string(), "underscore".to_string());
+        layer
+            .runtime
+            .insert("issue-prefix".to_string(), "hyphen".to_string());
+        layer
+            .runtime
+            .insert("Issue.Prefix".to_string(), "dotted".to_string());
+
+        // All three spellings normalize to "issue-prefix"; the lookup must
+        // not depend on HashMap iteration order. Lexicographically smallest
+        // stored key ("Issue.Prefix") wins deterministically.
+        for _ in 0..8 {
+            assert_eq!(
+                get_value(&layer, &["issue_prefix", "issue-prefix"]).map(String::as_str),
+                Some("dotted")
+            );
+        }
+    }
+
+    #[test]
+    fn get_value_prefers_earlier_candidate_spelling() {
+        let mut layer = ConfigLayer::default();
+        layer
+            .runtime
+            .insert("prefix".to_string(), "generic".to_string());
+        layer
+            .runtime
+            .insert("issue_prefix".to_string(), "specific".to_string());
+
+        // "issue_prefix" is listed first, so its normalized form wins over
+        // the generic "prefix" fallback regardless of map order.
+        assert_eq!(
+            get_value(&layer, &["issue_prefix", "issue-prefix", "prefix"]).map(String::as_str),
+            Some("specific")
+        );
+        assert_eq!(
+            get_value(&layer, &["prefix"]).map(String::as_str),
+            Some("generic")
+        );
     }
 
     #[test]

@@ -1820,7 +1820,7 @@ mod tests {
                 issue: "br-1".to_string(),
                 direction: crate::cli::DepDirection::Down,
                 max_depth: 10,
-                format: "text".to_string(),
+                format: crate::cli::DepTreeFormat::Text,
             }),
         };
 

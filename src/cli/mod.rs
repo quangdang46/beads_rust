@@ -2693,6 +2693,15 @@ pub enum DepDirection {
     Both,
 }
 
+#[derive(ValueEnum, Debug, Clone, Copy, Default, Eq, PartialEq)]
+pub enum DepTreeFormat {
+    /// Plain-text indented tree.
+    #[default]
+    Text,
+    /// Mermaid `graph TD` diagram.
+    Mermaid,
+}
+
 #[derive(Args, Debug)]
 pub struct DepTreeArgs {
     /// Issue ID (root of tree)
@@ -2707,9 +2716,11 @@ pub struct DepTreeArgs {
     #[arg(long, default_value_t = 10)]
     pub max_depth: usize,
 
-    /// Output format: text, mermaid
-    #[arg(long, default_value = "text", add = ArgValueCompleter::new(dep_tree_format_completer))]
-    pub format: String,
+    /// Output format: text, mermaid. JSON/TOON output modes (`--json`,
+    /// `--toon`, or `BR_OUTPUT_FORMAT`) take precedence over this flag.
+    /// Matching is case-insensitive (`--format=MERMAID` works).
+    #[arg(long, default_value_t = DepTreeFormat::Text, value_enum, ignore_case = true, add = ArgValueCompleter::new(dep_tree_format_completer))]
+    pub format: DepTreeFormat,
 }
 
 #[derive(Args, Debug)]
@@ -3581,7 +3592,7 @@ pub struct StatsArgs {
     pub by_label: bool,
 
     /// Include recent activity stats explicitly (default unless `--no-activity`)
-    #[arg(long)]
+    #[arg(long, conflicts_with = "no_activity")]
     pub activity: bool,
 
     /// Skip recent activity stats (for performance)

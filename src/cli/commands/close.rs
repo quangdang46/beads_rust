@@ -3,8 +3,9 @@
 use crate::cli::CloseArgs as CliCloseArgs;
 use crate::cli::commands::{
     acquire_routed_workspace_write_lock, auto_import_storage_ctx_if_stale,
-    finalize_batched_blocked_cache_refresh, preserve_blocked_cache_on_error,
-    report_auto_flush_failure, resolve_issue_ids, update_issue_with_recovery,
+    finalize_batched_blocked_cache_refresh, metadata_with_pre_close_status,
+    preserve_blocked_cache_on_error, report_auto_flush_failure, resolve_issue_ids,
+    status_is_active_work, status_is_terminal, update_issue_with_recovery,
 };
 use crate::close_policy::{
     self, AttributionTier, AttributionValues, CloseEvidence, ClosePolicy, PolicyDocument,
@@ -703,6 +704,7 @@ fn execute_route(
     let id_config = config::id_config_from_layer(&config_layer);
     let resolver = IdResolver::new(ResolverConfig::with_prefix(id_config.prefix));
     let resolved_ids = resolve_issue_ids(&storage_ctx.storage, &resolver, &args.ids)?;
+    let custom_statuses = storage_ctx.storage.list_custom_statuses()?;
 
     // Closure-time policy gates (issue #274 Phase 1). Loading happens once per
     // route; if the file is absent the doc is the all-off default.
@@ -763,7 +765,7 @@ fn execute_route(
             continue;
         };
 
-        if issue.status.is_terminal() {
+        if status_is_terminal(&issue.status, &custom_statuses) {
             let skipped = SkippedIssue {
                 id: id.clone(),
                 reason: format!("already {}", issue.status.as_str()),
@@ -978,6 +980,9 @@ fn execute_route(
             closed_at: Some(Some(now)),
             close_reason: Some(Some(close_reason.clone())),
             closed_by_session: args.session.clone().map(Some),
+            // Record the status being left behind so `br reopen` can restore
+            // it (e.g. `in_progress`) instead of always reopening as `open`.
+            metadata: metadata_with_pre_close_status(issue).map(Some),
             skip_cache_rebuild: true,
             ..Default::default()
         };
@@ -1103,7 +1108,7 @@ fn execute_route(
                 "close",
                 issue_result,
             ) {
-                Ok(Some(issue)) if issue.status.is_active() => {
+                Ok(Some(issue)) if status_is_active_work(&issue.status, &custom_statuses) => {
                     unblocked.push(UnblockedIssue {
                         id: issue.id,
                         title: issue.title,

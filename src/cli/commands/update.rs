@@ -1,10 +1,12 @@
 //! Update command implementation.
 
 use super::{
-    RoutedWorkspaceWriteLock, acquire_routed_workspace_write_lock,
+    PRE_CLOSE_STATUS_KEY, RoutedWorkspaceWriteLock, acquire_routed_workspace_write_lock,
     auto_import_storage_ctx_if_stale, finalize_batched_blocked_cache_refresh,
+    metadata_insert_string_key_if_absent, metadata_remove_string_key,
     preserve_blocked_cache_on_error, report_auto_flush_failure, resolve_issue_id,
-    resolve_issue_ids, retry_mutation_with_jsonl_recovery, update_issue_with_recovery,
+    resolve_issue_ids, retry_mutation_with_jsonl_recovery, status_is_terminal,
+    update_issue_with_recovery,
 };
 use crate::cli::UpdateArgs;
 use crate::config;
@@ -461,26 +463,34 @@ fn prepare_single_route(
     // Status uses the strict CLI check: built-ins pass, customs must be
     // registered via `br custom-status add` (typos like `--status bogus`
     // are rejected even when the registry is empty).
-    if let Some(ref new_status) = update.status {
-        let custom_statuses = storage_ctx.storage.list_custom_statuses()?;
-        validate_cli_status(new_status, &custom_statuses)?;
-    }
+    let custom_statuses = if update.status.is_some() {
+        let statuses = storage_ctx.storage.list_custom_statuses()?;
+        if let Some(ref new_status) = update.status {
+            validate_cli_status(new_status, &statuses)?;
+        }
+        statuses
+    } else {
+        Vec::new()
+    };
     if let Some(ref new_type) = update.issue_type {
         let custom_types = storage_ctx.storage.list_custom_types()?;
         validate_custom_type_against_registry(new_type, &custom_types)?;
     }
 
-    // A `--status` change on a closed issue would silently reopen it,
+    // A `--status` change on a terminal issue would silently reopen it,
     // bypassing `br reopen`'s audit trail (status event + optional reason
     // comment). Refuse and direct the caller at the dedicated command.
-    // Field-only updates on closed issues remain allowed.
+    // "Terminal" honors registered custom-status categories: a custom status
+    // with `--category done`/`frozen` is just as closed as `closed`.
+    // `tombstone` is excluded — `validate_mutable_target_issues` rejects it
+    // downstream with the dedicated "cannot update tombstone issue" error.
+    // Field-only updates on terminal issues remain allowed.
     if update.status.is_some() {
         for id in &resolved_ids {
-            if storage_ctx
-                .storage
-                .get_issue(id)?
-                .is_some_and(|issue| issue.status == Status::Closed)
-            {
+            if storage_ctx.storage.get_issue(id)?.is_some_and(|issue| {
+                issue.status != Status::Tombstone
+                    && status_is_terminal(&issue.status, &custom_statuses)
+            }) {
                 return Err(BeadsError::validation(
                     "status",
                     format!(
@@ -610,6 +620,9 @@ fn execute_prepared_route(
     let defer_blocked_cache_rebuild = prepared.update.status.is_some()
         || !matches!(prepared.resolved_parent, ParentUpdatePlan::Unchanged);
     let parent_changes_cache = !matches!(prepared.resolved_parent, ParentUpdatePlan::Unchanged);
+    // Custom-status registry for category-aware terminal checks when
+    // recording `pre_close_status` metadata below.
+    let custom_statuses = prepared.storage_ctx.storage.list_custom_statuses()?;
 
     for id in &prepared.resolved_ids {
         // Get issue before update for change tracking
@@ -640,28 +653,75 @@ fn execute_prepared_route(
                 };
                 issue_update.notes = Some(Some(new_notes));
             }
-            // Record the status being left behind when transitioning INTO
-            // `deferred` via `--status deferred`, so `br undefer` can restore
-            // it (e.g. `in_progress`) instead of always reopening as `open`.
-            if issue_update.status == Some(Status::Deferred)
-                && issue_before
-                    .as_ref()
-                    .is_some_and(|i| i.status != Status::Deferred)
-                && let Some(before) = issue_before.as_ref()
-                && let Some(metadata) = super::defer::metadata_with_pre_defer_status(before)
-            {
-                issue_update.metadata = Some(Some(metadata));
-            }
-            // Conversely, leaving `deferred` for any other status drops the
-            // recorded pre-defer status so a later defer records fresh.
-            if !matches!(issue_update.status, None | Some(Status::Deferred))
-                && issue_before
-                    .as_ref()
-                    .is_some_and(|i| i.status == Status::Deferred)
-                && let Some(before) = issue_before.as_ref()
-                && let Some(metadata) = super::defer::metadata_without_pre_defer_status(before)
-            {
-                issue_update.metadata = Some(Some(metadata));
+            // Status-transition metadata bookkeeping. All rules operate on
+            // one evolving metadata blob (starting from any value already
+            // staged, else the issue's current blob) so multiple transitions
+            // in a single update — e.g. deferred -> closed — cannot clobber
+            // each other's keys.
+            if let Some(before) = issue_before.as_ref() {
+                let mut blob: Option<String> = match &issue_update.metadata {
+                    Some(inner) => inner.clone(),
+                    None => before.metadata.clone(),
+                };
+                let mut touched = false;
+
+                // INTO `deferred`: record the status being left behind so
+                // `br undefer` can restore it (e.g. `in_progress`) instead of
+                // always reopening as `open`.
+                if issue_update.status == Some(Status::Deferred)
+                    && before.status != Status::Deferred
+                    && let Some(metadata) = metadata_insert_string_key_if_absent(
+                        blob.as_deref(),
+                        super::defer::PRE_DEFER_STATUS_KEY,
+                        before.status.as_str(),
+                    )
+                {
+                    blob = Some(metadata);
+                    touched = true;
+                }
+                // OUT of `deferred`: drop the recorded pre-defer status so a
+                // later defer records fresh.
+                if !matches!(issue_update.status, None | Some(Status::Deferred))
+                    && before.status == Status::Deferred
+                    && let Some(metadata) = metadata_remove_string_key(
+                        blob.as_deref(),
+                        super::defer::PRE_DEFER_STATUS_KEY,
+                    )
+                {
+                    blob = Some(metadata);
+                    touched = true;
+                }
+                // INTO `closed`: record the status being left behind so
+                // `br reopen` can restore it (e.g. `in_progress`) instead of
+                // always reopening as `open`.
+                if issue_update.status == Some(Status::Closed)
+                    && !status_is_terminal(&before.status, &custom_statuses)
+                    && let Some(metadata) = metadata_insert_string_key_if_absent(
+                        blob.as_deref(),
+                        PRE_CLOSE_STATUS_KEY,
+                        before.status.as_str(),
+                    )
+                {
+                    blob = Some(metadata);
+                    touched = true;
+                }
+                // OUT of a terminal status: drop the recorded pre-close
+                // status so a later close records fresh. (The closed-guard
+                // above normally rejects such transitions via `br update`;
+                // `br reopen` handles the real path and clears the key
+                // itself. Kept here for completeness.)
+                if issue_update.status.is_some()
+                    && issue_update.status != Some(Status::Closed)
+                    && status_is_terminal(&before.status, &custom_statuses)
+                    && let Some(metadata) =
+                        metadata_remove_string_key(blob.as_deref(), PRE_CLOSE_STATUS_KEY)
+                {
+                    blob = Some(metadata);
+                    touched = true;
+                }
+                if touched {
+                    issue_update.metadata = Some(blob);
+                }
             }
             issue_update.skip_cache_rebuild = defer_blocked_cache_rebuild;
             // Stage Tier 1 attribution (issue #312, Layer 3 capture-only) so the

@@ -926,10 +926,13 @@ fn detect_status_intent(input: &str) -> Option<&'static str> {
         return Some(canonical);
     }
 
-    // Prefix match
-    for &status in VALID_STATUSES.iter() {
-        if status.starts_with(&lower) {
-            return Some(status);
+    // Prefix match — require at least 2 chars so empty/1-char input cannot
+    // match an arbitrary first entry (`""` is a prefix of everything).
+    if lower.len() >= 2 {
+        for &status in VALID_STATUSES.iter() {
+            if status.starts_with(&lower) {
+                return Some(status);
+            }
         }
     }
 
@@ -950,10 +953,12 @@ fn detect_type_intent(input: &str) -> Option<&'static str> {
         return Some(canonical);
     }
 
-    // Prefix match
-    for &t in VALID_TYPES.iter() {
-        if t.starts_with(&lower) {
-            return Some(t);
+    // Prefix match — require at least 2 chars (see detect_status_intent).
+    if lower.len() >= 2 {
+        for &t in VALID_TYPES.iter() {
+            if t.starts_with(&lower) {
+                return Some(t);
+            }
         }
     }
 
@@ -1141,6 +1146,9 @@ mod tests {
         assert_eq!(detect_status_intent("draft"), Some("draft"));
         assert_eq!(detect_status_intent("op"), Some("open")); // Prefix match
         assert_eq!(detect_status_intent("xyz"), None);
+        // Empty/1-char input must not prefix-match an arbitrary status.
+        assert_eq!(detect_status_intent(""), None);
+        assert_eq!(detect_status_intent("o"), None);
     }
 
     #[test]
@@ -1150,6 +1158,8 @@ mod tests {
         assert_eq!(detect_type_intent("TASK"), Some("task"));
         assert_eq!(detect_type_intent("docs"), Some("docs"));
         assert_eq!(detect_type_intent("xyz"), None);
+        assert_eq!(detect_type_intent(""), None);
+        assert_eq!(detect_type_intent("b"), None);
     }
 
     #[test]

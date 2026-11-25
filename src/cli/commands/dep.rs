@@ -8,7 +8,7 @@ use super::{
 };
 use crate::cli::{
     DepAddArgs, DepCommands, DepCyclesArgs, DepDirection, DepListArgs, DepRemoveArgs, DepTreeArgs,
-    OutputFormat, resolve_output_format_basic_with_outer_mode,
+    DepTreeFormat, OutputFormat, resolve_output_format_basic_with_outer_mode,
 };
 use crate::config;
 use crate::error::{BeadsError, Result};
@@ -1480,7 +1480,7 @@ fn dep_tree(
     }
 
     // Mermaid format output
-    if args.format.eq_ignore_ascii_case("mermaid") {
+    if args.format == DepTreeFormat::Mermaid {
         render_dep_tree_mermaid(&nodes);
         return Ok(());
     }
@@ -1495,13 +1495,27 @@ fn dep_tree(
         // Rich mode: Use tree component with styled output
         render_dep_tree_rich(ctx, &nodes);
     } else {
-        // Plain mode: Simple indented text
-        for node in &nodes {
+        // Plain mode: Simple indented text. The last index carrying each
+        // `parent_key` is that parent's final child, so it renders with └──.
+        let mut last_child_index: HashMap<Option<&str>, usize> = HashMap::new();
+        for (index, node) in nodes.iter().enumerate() {
+            last_child_index.insert(node.parent_key.as_deref(), index);
+        }
+        for (index, node) in nodes.iter().enumerate() {
             let indent = "  ".repeat(node.depth);
+            let is_last_child = last_child_index
+                .get(&node.parent_key.as_deref())
+                .is_some_and(|&last| last == index);
             let prefix = if node.depth == 0 {
                 ""
             } else if node.truncated {
-                "├── (truncated) "
+                if is_last_child {
+                    "└── (truncated) "
+                } else {
+                    "├── (truncated) "
+                }
+            } else if is_last_child {
+                "└── "
             } else {
                 "├── "
             };
@@ -2173,7 +2187,7 @@ mod tests {
             issue: issue.to_string(),
             direction,
             max_depth,
-            format: "text".to_string(),
+            format: DepTreeFormat::Text,
         }
     }
 

@@ -2,14 +2,15 @@
 
 use crate::cli::commands::{
     acquire_routed_workspace_write_lock, auto_import_storage_ctx_if_stale,
-    finalize_batched_blocked_cache_refresh, preserve_blocked_cache_on_error,
-    report_auto_flush_failure, resolve_issue_ids, update_issue_with_recovery,
+    finalize_batched_blocked_cache_refresh, metadata_insert_string_key_if_absent,
+    metadata_remove_string_key, metadata_string_value, preserve_blocked_cache_on_error,
+    report_auto_flush_failure, resolve_issue_ids, status_is_terminal, update_issue_with_recovery,
 };
 use crate::cli::{DeferArgs, UndeferArgs};
 use crate::config;
 use crate::error::{BeadsError, Result};
 use crate::format::sanitize_terminal_inline;
-use crate::model::{Issue, Status};
+use crate::model::{CustomStatus, Issue, Status};
 use crate::output::{OutputContext, OutputMode};
 use crate::storage::IssueUpdate;
 use crate::util::id::{IdResolver, ResolverConfig};
@@ -65,54 +66,44 @@ enum DeferredOutcome {
 /// Metadata key recording the status an issue held before being deferred.
 /// Stored inside the issue's JSON `metadata` blob so `br undefer` can restore
 /// e.g. `in_progress` instead of always reopening as `open`.
-const PRE_DEFER_STATUS_KEY: &str = "pre_defer_status";
+pub(crate) const PRE_DEFER_STATUS_KEY: &str = "pre_defer_status";
 
 /// Read the recorded pre-defer status from an issue's metadata blob.
 pub(crate) fn pre_defer_status(issue: &Issue) -> Option<Status> {
-    let metadata = issue.metadata.as_deref()?;
-    let value: serde_json::Value = serde_json::from_str(metadata).ok()?;
-    value.get(PRE_DEFER_STATUS_KEY)?.as_str()?.parse().ok()
+    metadata_string_value(issue.metadata.as_deref(), PRE_DEFER_STATUS_KEY)?
+        .parse()
+        .ok()
 }
 
 /// Merge `pre_defer_status` into the issue's metadata blob, preserving any
 /// existing keys. Returns `Some(json)` to write, or `None` when the existing
 /// blob is not a JSON object and must be left untouched.
 pub(crate) fn metadata_with_pre_defer_status(issue: &Issue) -> Option<String> {
-    let mut value: serde_json::Value = match issue.metadata.as_deref() {
-        Some(raw) => serde_json::from_str(raw).ok()?,
-        None => serde_json::json!({}),
-    };
-    let object = value.as_object_mut()?;
-    if object.contains_key(PRE_DEFER_STATUS_KEY) {
-        return None;
-    }
-    object.insert(
-        PRE_DEFER_STATUS_KEY.to_string(),
-        serde_json::Value::String(issue.status.as_str().to_string()),
-    );
-    serde_json::to_string(&value).ok()
+    metadata_insert_string_key_if_absent(
+        issue.metadata.as_deref(),
+        PRE_DEFER_STATUS_KEY,
+        issue.status.as_str(),
+    )
 }
 
 /// Remove `pre_defer_status` from the metadata blob after undefer. Returns
 /// `Some(json)` to write, or `None` when the blob is not a JSON object.
 pub(crate) fn metadata_without_pre_defer_status(issue: &Issue) -> Option<String> {
-    let raw = issue.metadata.as_deref()?;
-    let mut value: serde_json::Value = serde_json::from_str(raw).ok()?;
-    let object = value.as_object_mut()?;
-    if object.remove(PRE_DEFER_STATUS_KEY).is_none() {
-        return None;
-    }
-    serde_json::to_string(&value).ok()
+    metadata_remove_string_key(issue.metadata.as_deref(), PRE_DEFER_STATUS_KEY)
 }
 
-fn restored_status_after_undefer(issue: &Issue) -> Status {
+fn restored_status_after_undefer(issue: &Issue, custom_statuses: &[CustomStatus]) -> Status {
     if issue.status != Status::Deferred {
         return issue.status.clone();
     }
     // Prefer the status recorded at defer time (e.g. `in_progress`); fall
     // back to `open` for issues deferred before this was tracked.
     match pre_defer_status(issue) {
-        Some(status) if !status.is_terminal() && status != Status::Deferred => status,
+        Some(status)
+            if !status_is_terminal(&status, custom_statuses) && status != Status::Deferred =>
+        {
+            status
+        }
         _ => Status::Open,
     }
 }
@@ -287,6 +278,7 @@ fn execute_defer_route(
     }
 
     let resolved_ids = resolve_issue_ids(&storage_ctx.storage, &resolver, &args.ids)?;
+    let custom_statuses = storage_ctx.storage.list_custom_statuses()?;
 
     let mut deferred_issues: Vec<DeferredIssue> = Vec::new();
     let mut skipped_issues: Vec<SkippedIssue> = Vec::new();
@@ -313,7 +305,7 @@ fn execute_defer_route(
             continue;
         };
 
-        if issue.status.is_terminal() {
+        if status_is_terminal(&issue.status, &custom_statuses) {
             tracing::debug!(id = %id, status = ?issue.status, "Issue is terminal");
             let skipped = SkippedIssue {
                 id: id.clone(),
@@ -560,6 +552,7 @@ fn execute_undefer_route(
     let id_config = config::id_config_from_layer(&config_layer);
     let resolver = IdResolver::new(ResolverConfig::with_prefix(id_config.prefix));
     let resolved_ids = resolve_issue_ids(&storage_ctx.storage, &resolver, &args.ids)?;
+    let custom_statuses = storage_ctx.storage.list_custom_statuses()?;
 
     let mut undeferred_issues: Vec<DeferredIssue> = Vec::new();
     let mut skipped_issues: Vec<SkippedIssue> = Vec::new();
@@ -597,7 +590,7 @@ fn execute_undefer_route(
             continue;
         }
 
-        if issue.status.is_terminal() {
+        if status_is_terminal(&issue.status, &custom_statuses) {
             tracing::debug!(id = %id, status = ?issue.status, "Issue is terminal");
             let skipped = SkippedIssue {
                 id: id.clone(),
@@ -608,7 +601,7 @@ fn execute_undefer_route(
             continue;
         }
 
-        let restored_status = restored_status_after_undefer(&issue);
+        let restored_status = restored_status_after_undefer(&issue, &custom_statuses);
         let status_update = if issue.status == Status::Deferred {
             Some(restored_status.clone())
         } else {
@@ -948,15 +941,39 @@ mod tests {
         let mut issue = make_issue("bd-1", "t");
         issue.status = Status::Deferred;
         issue.metadata = Some(r#"{"pre_defer_status":"in_progress"}"#.to_string());
-        assert_eq!(restored_status_after_undefer(&issue), Status::InProgress);
+        assert_eq!(
+            restored_status_after_undefer(&issue, &[]),
+            Status::InProgress
+        );
 
         // No recorded status → open (legacy behaviour).
         issue.metadata = None;
-        assert_eq!(restored_status_after_undefer(&issue), Status::Open);
+        assert_eq!(restored_status_after_undefer(&issue, &[]), Status::Open);
 
         // Terminal recorded status is never restored.
         issue.metadata = Some(r#"{"pre_defer_status":"closed"}"#.to_string());
-        assert_eq!(restored_status_after_undefer(&issue), Status::Open);
+        assert_eq!(restored_status_after_undefer(&issue, &[]), Status::Open);
+
+        // A custom status registered with a `done`/`frozen` category is also
+        // treated as terminal and never restored.
+        issue.metadata = Some(r#"{"pre_defer_status":"archived_done"}"#.to_string());
+        let done_custom = vec![CustomStatus {
+            name: "archived_done".to_string(),
+            category: "done".to_string(),
+        }];
+        assert_eq!(
+            restored_status_after_undefer(&issue, &done_custom),
+            Status::Open
+        );
+        let active_custom = vec![CustomStatus {
+            name: "archived_done".to_string(),
+            category: "active".to_string(),
+        }];
+        issue.status = Status::Deferred;
+        assert_eq!(
+            restored_status_after_undefer(&issue, &active_custom),
+            Status::Custom("archived_done".to_string())
+        );
     }
 
     #[test]

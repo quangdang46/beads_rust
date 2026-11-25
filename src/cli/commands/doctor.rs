@@ -11062,8 +11062,19 @@ pub fn execute(args: &DoctorArgs, cli: &config::CliOverrides, ctx: &OutputContex
 
     // WP6: --robot-triage short-circuits the flat run with a single
     // `br.doctor.triage.v1` envelope. Read-only; no further dispatch.
+    // Exit contract mirrors the flat run (and ROBOT_HANDBOOK): exit
+    // `FindingsPresent` (1) when any check is not OK — or, under
+    // `--allow-warnings`, only when an Error check is present.
     if args.robot_triage {
         emit_flat_robot_triage(&initial.report);
+        let should_fail = if args.allow_warnings {
+            has_error(&initial.report.checks)
+        } else {
+            has_non_ok(&initial.report.checks)
+        };
+        if should_fail {
+            std::process::exit(DoctorExitCode::FindingsPresent.as_i32());
+        }
         return Ok(());
     }
 
