@@ -46,15 +46,28 @@ pub fn execute_with_storage(
 }
 
 fn execute_inner(args: &StaleArgs, ctx: &OutputContext, storage: &SqliteStorage) -> Result<()> {
-    let statuses = if args.status.is_empty() {
+    // `--status all` means "no status filter" (same convention as `br list`);
+    // otherwise it parses to `Status::Custom("all")` and matches nothing.
+    let statuses = if args.status.is_empty()
+        || args
+            .status
+            .iter()
+            .any(|s| s.trim().eq_ignore_ascii_case("all"))
+    {
         Vec::new()
     } else {
         parse_statuses(&args.status)?
     };
 
+    let status_all = args
+        .status
+        .iter()
+        .any(|s| s.trim().eq_ignore_ascii_case("all"));
     let mut filters = ListFilters::default();
     if statuses.is_empty() {
         filters.include_deferred = true;
+        // `--status all` mirrors `br list`: every status, closed included.
+        filters.include_closed = status_all;
     } else {
         if statuses.iter().any(Status::is_terminal) {
             filters.include_closed = true;

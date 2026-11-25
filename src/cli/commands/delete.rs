@@ -151,10 +151,17 @@ pub fn execute(
             return Ok(());
         }
 
+        // Honor `--reason`; keep the historical "delete --hard" label when
+        // the caller left the default "delete" reason in place.
+        let purge_reason = if args.reason == "delete" {
+            "delete --hard".to_string()
+        } else {
+            args.reason.clone()
+        };
         for ts in &tombstones {
             storage_ctx
                 .storage
-                .purge_issue(&ts.id, "delete --hard")
+                .purge_issue(&ts.id, &purge_reason)
                 .map_err(|e| {
                     BeadsError::internal(&format!("failed to purge tombstone {}: {e}", ts.id))
                 })?;

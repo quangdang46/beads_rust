@@ -85,6 +85,18 @@ impl IdGenerator {
         &self.config.prefix
     }
 
+    /// Sanitized `(min, max)` hash-length bounds.
+    ///
+    /// Config values are clamped so a bad `min_hash_length`/`max_hash_length`
+    /// cannot produce an empty hash (min = 0 → IDs like `br-`), invert the
+    /// range (min > max), or send `36_f64.powi` / the collision loop into
+    /// near-infinite territory (huge max).
+    fn hash_len_bounds(&self) -> (usize, usize) {
+        let min = self.config.min_hash_length.clamp(1, MAX_ID_HASH_LEN);
+        let max = self.config.max_hash_length.clamp(min, MAX_ID_HASH_LEN);
+        (min, max)
+    }
+
     /// Compute the optimal hash length for a given issue count.
     ///
     /// Uses birthday problem approximation to estimate collision probability.
@@ -97,8 +109,9 @@ impl IdGenerator {
     pub fn optimal_length(&self, issue_count: usize) -> usize {
         let n = issue_count as f64;
         let max_prob = self.config.max_collision_prob;
+        let (min_len, max_len) = self.hash_len_bounds();
 
-        for len in self.config.min_hash_length..=self.config.max_hash_length {
+        for len in min_len..=max_len {
             // Base36 has 36^len possible values
             let space = 36_f64.powi(len as i32);
             // Birthday problem: P(collision) ≈ 1 - e^(-n²/2d)
@@ -107,7 +120,7 @@ impl IdGenerator {
                 return len;
             }
         }
-        self.config.max_hash_length
+        max_len
     }
 
     /// Generate a candidate ID with the given parameters.
@@ -156,6 +169,7 @@ impl IdGenerator {
         }
 
         let mut length = self.optimal_length(input.issue_count);
+        let (_, max_hash_length) = self.hash_len_bounds();
         // Cap how much we extend the hash before we fall back to the
         // hash-only path; max_hash_length is bounded by parser limits.
         loop {
@@ -173,7 +187,7 @@ impl IdGenerator {
                     return id;
                 }
             }
-            if length < self.config.max_hash_length {
+            if length < max_hash_length {
                 length += 1;
             } else {
                 // Saturated the hash length budget for the slug path. Drop
@@ -207,6 +221,7 @@ impl IdGenerator {
         F: Fn(&str) -> bool,
     {
         let mut length = self.optimal_length(issue_count);
+        let (_, max_hash_length) = self.hash_len_bounds();
 
         loop {
             // Try nonces 0..10 at this length
@@ -219,7 +234,7 @@ impl IdGenerator {
             }
 
             // All nonces collided, increase length
-            if length < self.config.max_hash_length {
+            if length < max_hash_length {
                 length += 1;
             } else {
                 // Fallback: use full hash with extra entropy
@@ -291,6 +306,9 @@ fn append_seed_part(seed: &mut String, value: &str) {
 /// encodes as base36, and truncates to the requested length.
 #[must_use]
 pub fn compute_id_hash(input: &str, length: usize) -> String {
+    // Clamp so a zero/huge length cannot yield an empty hash (`br-`) or an
+    // oversized ID; MAX_ID_HASH_LEN is the schema bound.
+    let length = length.clamp(1, MAX_ID_HASH_LEN);
     let mut hasher = Sha256::new();
     hasher.update(input.as_bytes());
     let result = hasher.finalize();
@@ -1492,6 +1510,46 @@ mod tests {
         let id2 = id_gen.generate("Test", None, None, now, 0, |id| generated.contains(id));
 
         assert_ne!(id1, id2);
+    }
+
+    #[test]
+    fn test_id_generator_clamps_bad_hash_lengths() {
+        // min = 0 must not yield an empty hash / `br-` IDs.
+        let zero_min = IdGenerator::new(IdConfig {
+            min_hash_length: 0,
+            max_hash_length: 0,
+            ..IdConfig::default()
+        });
+        let now = Utc::now();
+        let id = zero_min.generate("T", None, None, now, 0, |_| false);
+        assert!(id.len() > "br-".len(), "empty hash produced: {id}");
+        assert!(is_valid_id_format(&id));
+        assert!(zero_min.optimal_length(0) >= 1);
+
+        // min > max must not invert the range or panic.
+        let inverted = IdGenerator::new(IdConfig {
+            min_hash_length: 10,
+            max_hash_length: 2,
+            ..IdConfig::default()
+        });
+        let len = inverted.optimal_length(usize::MAX);
+        assert!((1..=MAX_ID_HASH_LEN).contains(&len));
+        let id2 = inverted.generate("T", None, None, now, 0, |_| false);
+        assert!(is_valid_id_format(&id2));
+
+        // Huge max must be capped at MAX_ID_HASH_LEN.
+        let huge = IdGenerator::new(IdConfig {
+            min_hash_length: 3,
+            max_hash_length: usize::MAX,
+            ..IdConfig::default()
+        });
+        assert!(huge.optimal_length(usize::MAX) <= MAX_ID_HASH_LEN);
+    }
+
+    #[test]
+    fn test_compute_id_hash_clamps_length() {
+        assert_eq!(compute_id_hash("seed", 0).len(), 1);
+        assert_eq!(compute_id_hash("seed", usize::MAX).len(), MAX_ID_HASH_LEN);
     }
 
     #[test]

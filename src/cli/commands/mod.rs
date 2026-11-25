@@ -1,7 +1,7 @@
 use crate::config::OpenStorageResult;
 use crate::error::BeadsError;
 use crate::format::sanitize_terminal_text;
-use crate::model::Issue;
+use crate::model::{CustomStatus, Issue, Status};
 use crate::output::OutputContext;
 use crate::storage::{IssueUpdate, SqliteStorage};
 use crate::sync::auto_import_if_stale;
@@ -520,6 +520,107 @@ pub(super) fn external_project_db_paths_after_auto_import_if_needed(
         config_layer,
         beads_dir,
     ))
+}
+
+/// Whether `status` is terminal for lifecycle guards, honoring registered
+/// custom-status categories: `done`/`frozen` behave like `closed`.
+///
+/// `Status::is_terminal()` alone cannot see the custom-status registry, so
+/// guards that decide "may this issue still transition?" must go through
+/// this helper — otherwise a custom status registered with `--category done`
+/// falls through lifecycle cracks (reopen skips it, defer treats it as
+/// non-terminal, update's closed-guard misses it).
+pub(super) fn status_is_terminal(status: &Status, custom_statuses: &[CustomStatus]) -> bool {
+    if status.is_terminal() {
+        return true;
+    }
+    let Status::Custom(name) = status else {
+        return false;
+    };
+    custom_statuses
+        .iter()
+        .any(|cs| cs.name.trim().eq_ignore_ascii_case(name) && cs.is_terminal_category())
+}
+
+/// Whether `status` represents in-flight work for candidate scans such as
+/// `br orphans`: built-in active statuses (`open`, `in_progress`, `hooked`)
+/// plus custom statuses that are not registered as `done`/`frozen`.
+pub(super) fn status_is_active_work(status: &Status, custom_statuses: &[CustomStatus]) -> bool {
+    match status {
+        Status::Custom(_) => !status_is_terminal(status, custom_statuses),
+        other => other.is_active(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Issue `metadata` JSON-blob helpers (pre-close / pre-defer status keys)
+// ---------------------------------------------------------------------------
+
+/// Read a string value from an issue's JSON `metadata` blob.
+pub(crate) fn metadata_string_value(raw: Option<&str>, key: &str) -> Option<String> {
+    let raw = raw?;
+    let json: serde_json::Value = serde_json::from_str(raw).ok()?;
+    json.get(key)?.as_str().map(str::to_string)
+}
+
+/// Insert `key: value` into the metadata blob, preserving existing keys.
+/// Returns `None` when the key already exists or the blob is not a JSON
+/// object (in which case the blob must be left untouched).
+pub(crate) fn metadata_insert_string_key_if_absent(
+    raw: Option<&str>,
+    key: &str,
+    value: &str,
+) -> Option<String> {
+    let mut json: serde_json::Value = match raw {
+        Some(raw) => serde_json::from_str(raw).ok()?,
+        None => serde_json::json!({}),
+    };
+    let object = json.as_object_mut()?;
+    if object.contains_key(key) {
+        return None;
+    }
+    object.insert(
+        key.to_string(),
+        serde_json::Value::String(value.to_string()),
+    );
+    serde_json::to_string(&json).ok()
+}
+
+/// Remove `key` from the metadata blob. Returns `None` when the blob is not
+/// a JSON object or the key was absent.
+pub(crate) fn metadata_remove_string_key(raw: Option<&str>, key: &str) -> Option<String> {
+    let raw = raw?;
+    let mut json: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let object = json.as_object_mut()?;
+    object.remove(key)?;
+    serde_json::to_string(&json).ok()
+}
+
+/// Metadata key recording the status an issue held before being closed.
+/// Mirrors `pre_defer_status` so `br reopen` can restore e.g. `in_progress`
+/// instead of always reopening as `open`.
+pub(crate) const PRE_CLOSE_STATUS_KEY: &str = "pre_close_status";
+
+/// Read the recorded pre-close status from an issue's metadata blob.
+pub(crate) fn pre_close_status(issue: &Issue) -> Option<Status> {
+    metadata_string_value(issue.metadata.as_deref(), PRE_CLOSE_STATUS_KEY)?
+        .parse()
+        .ok()
+}
+
+/// Merge `pre_close_status` into the issue's metadata blob.
+pub(crate) fn metadata_with_pre_close_status(issue: &Issue) -> Option<String> {
+    metadata_insert_string_key_if_absent(
+        issue.metadata.as_deref(),
+        PRE_CLOSE_STATUS_KEY,
+        issue.status.as_str(),
+    )
+}
+
+/// Remove `pre_close_status` from the metadata blob (e.g. after a reopen
+/// consumed it, or when the status changed by other means).
+pub(crate) fn metadata_without_pre_close_status(issue: &Issue) -> Option<String> {
+    metadata_remove_string_key(issue.metadata.as_deref(), PRE_CLOSE_STATUS_KEY)
 }
 
 pub(super) struct RoutedWorkspaceWriteLock {

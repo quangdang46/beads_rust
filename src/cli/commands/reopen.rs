@@ -3,9 +3,9 @@
 use crate::cli::ReopenArgs;
 use crate::cli::commands::{
     acquire_routed_workspace_write_lock, auto_import_storage_ctx_if_stale,
-    finalize_batched_blocked_cache_refresh, preserve_blocked_cache_on_error,
-    report_auto_flush_failure, resolve_issue_ids, retry_mutation_with_jsonl_recovery,
-    update_issue_with_recovery,
+    finalize_batched_blocked_cache_refresh, metadata_without_pre_close_status, pre_close_status,
+    preserve_blocked_cache_on_error, report_auto_flush_failure, resolve_issue_ids,
+    retry_mutation_with_jsonl_recovery, status_is_terminal, update_issue_with_recovery,
 };
 use crate::config;
 use crate::error::{BeadsError, Result};
@@ -216,6 +216,7 @@ fn execute_route(
     let id_config = config::id_config_from_layer(&config_layer);
     let resolver = IdResolver::new(ResolverConfig::with_prefix(id_config.prefix));
     let resolved_ids = resolve_issue_ids(&storage_ctx.storage, &resolver, &args.ids)?;
+    let custom_statuses = storage_ctx.storage.list_custom_statuses()?;
 
     let mut reopened_issues: Vec<ReopenedIssue> = Vec::new();
     let mut skipped_issues: Vec<SkippedIssue> = Vec::new();
@@ -253,7 +254,10 @@ fn execute_route(
             continue;
         }
 
-        if issue.status != Status::Closed {
+        // Terminal statuses may be reopened: `closed` plus any custom status
+        // registered with a `done`/`frozen` category. `tombstone` stays
+        // unrecoverable by design.
+        if !status_is_terminal(&issue.status, &custom_statuses) {
             tracing::debug!(id = %id, status = ?issue.status, "Issue is not closed");
             let skipped = SkippedIssue {
                 id: id.clone(),
@@ -264,10 +268,23 @@ fn execute_route(
             continue;
         }
 
+        // Restore the status recorded at close time (e.g. `in_progress`),
+        // mirroring `br undefer`'s `pre_defer_status` handling. Fall back to
+        // `open` for issues closed before this was tracked, and never
+        // restore another terminal/`deferred` status.
+        let restored_status = match pre_close_status(&issue) {
+            Some(status)
+                if !status_is_terminal(&status, &custom_statuses) && status != Status::Deferred =>
+            {
+                status
+            }
+            _ => Status::Open,
+        };
+
         tracing::debug!(previous_status = ?issue.status, "Issue was previously {:?}", issue.status);
 
         let update = IssueUpdate {
-            status: Some(Status::Open),
+            status: Some(restored_status.clone()),
             closed_at: Some(None),
             close_reason: Some(None),
             closed_by_session: Some(None),
@@ -275,6 +292,9 @@ fn execute_route(
             deleted_at: Some(None),
             deleted_by: Some(None),
             delete_reason: Some(None),
+            // Consume the recorded pre-close status so a later close records
+            // fresh (same lifecycle as `pre_defer_status` on undefer).
+            metadata: metadata_without_pre_close_status(&issue).map(Some),
             skip_cache_rebuild: true,
             ..Default::default()
         };
@@ -326,7 +346,7 @@ fn execute_route(
         let reopened = ReopenedIssue {
             id: id.clone(),
             title: issue.title.clone(),
-            status: "open".to_string(),
+            status: restored_status.as_str().to_string(),
             closed_at: None,
         };
         ordered_outcomes.push(ReopenOutcome::Reopened(reopened.clone()));
@@ -456,7 +476,7 @@ fn render_reopen_rich(
             content.append_styled("  Status: ", theme.dimmed.clone());
             content.append_styled("closed", theme.error.clone());
             content.append(" \u{2192} ");
-            content.append_styled("open", theme.success.clone());
+            content.append_styled(item.status.as_str(), theme.success.clone());
             content.append("\n");
         }
 

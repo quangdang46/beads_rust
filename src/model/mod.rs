@@ -769,6 +769,20 @@ pub enum StatusCategory {
 }
 
 impl StatusCategory {
+    /// Parse a category name (`active`, `wip`, `done`, `frozen`,
+    /// `unspecified`); unknown values become `Custom`.
+    #[must_use]
+    pub fn parse(value: &str) -> Self {
+        match value.trim().to_lowercase().as_str() {
+            "active" => Self::Active,
+            "wip" => Self::Wip,
+            "done" => Self::Done,
+            "frozen" => Self::Frozen,
+            "unspecified" => Self::Unspecified,
+            other => Self::Custom(other.to_string()),
+        }
+    }
+
     #[must_use]
     pub fn as_str(&self) -> &str {
         match self {
@@ -779,6 +793,19 @@ impl StatusCategory {
             Self::Unspecified => "unspecified",
             Self::Custom(value) => value,
         }
+    }
+
+    /// Whether issues in this category behave like finished work for
+    /// lifecycle guards (`done`/`frozen` act like `closed`).
+    #[must_use]
+    pub const fn is_terminal(&self) -> bool {
+        matches!(self, Self::Done | Self::Frozen)
+    }
+
+    /// Whether issues in this category behave like in-flight work.
+    #[must_use]
+    pub const fn is_active(&self) -> bool {
+        matches!(self, Self::Active | Self::Wip | Self::Unspecified)
     }
 
     #[must_use]
@@ -801,6 +828,22 @@ impl fmt::Display for StatusCategory {
 pub struct CustomStatus {
     pub name: String,
     pub category: String,
+}
+
+impl CustomStatus {
+    /// Whether the registered category behaves like finished work
+    /// (`done`/`frozen`), i.e. lifecycle guards treat the status as terminal.
+    #[must_use]
+    pub fn is_terminal_category(&self) -> bool {
+        StatusCategory::parse(&self.category).is_terminal()
+    }
+
+    /// Whether the registered category behaves like in-flight work
+    /// (anything that is not `done`/`frozen`).
+    #[must_use]
+    pub fn is_active_category(&self) -> bool {
+        !self.is_terminal_category()
+    }
 }
 
 /// A custom type registered in the database-backed workflow config (Issue #5).
@@ -1245,6 +1288,7 @@ impl Issue {
     /// semantically identical issues look different across import/export
     /// boundaries, while still comparing the full synced payload including
     /// labels, dependencies, comments, and user-visible timestamps like `due_at`.
+    #[allow(clippy::too_many_lines)]
     #[must_use]
     pub fn sync_equals(&self, other: &Self) -> bool {
         if self.id != other.id
@@ -1270,14 +1314,38 @@ impl Issue {
             || self.source_system != other.source_system
             || self.source_repo != other.source_repo
             || self.source_repo_path != other.source_repo_path
+            || self.agent_context != other.agent_context
             || self.deleted_at != other.deleted_at
             || self.deleted_by != other.deleted_by
             || self.delete_reason != other.delete_reason
             || self.original_type != other.original_type
             || self.sender != other.sender
             || self.ephemeral != other.ephemeral
+            || self.no_history != other.no_history
             || self.pinned != other.pinned
             || self.is_template != other.is_template
+            || self.mol_type != other.mol_type
+            || self.work_type != other.work_type
+            || self.wisp_type != other.wisp_type
+            || self.spec_id != other.spec_id
+            || self.started_at != other.started_at
+            || self.metadata != other.metadata
+            || self.source_formula != other.source_formula
+            || self.source_location != other.source_location
+            || self.await_type != other.await_type
+            || self.await_id != other.await_id
+            || self.timeout_seconds != other.timeout_seconds
+            || self.holder != other.holder
+            || self.hook_bead != other.hook_bead
+            || self.role_bead != other.role_bead
+            || self.agent_state != other.agent_state
+            || self.role_type != other.role_type
+            || self.rig != other.rig
+            || self.event_kind != other.event_kind
+            || self.target != other.target
+            || self.payload != other.payload
+            || self.crystallizes != other.crystallizes
+            || self.bonded_from != other.bonded_from
         {
             return false;
         }
@@ -1297,6 +1365,17 @@ impl Issue {
         other_labels.sort_unstable();
         other_labels.dedup();
         if self_labels != other_labels {
+            return false;
+        }
+
+        // Compare waiters (order independent — it is a set of issue IDs)
+        let mut self_waiters = self.waiters.clone();
+        self_waiters.sort_unstable();
+        self_waiters.dedup();
+        let mut other_waiters = other.waiters.clone();
+        other_waiters.sort_unstable();
+        other_waiters.dedup();
+        if self_waiters != other_waiters {
             return false;
         }
 
@@ -1327,7 +1406,7 @@ impl Issue {
             return false;
         }
 
-        // Compare comments (order independent)
+        // Compare comments (order independent); this is the final check.
         let mut self_comments = self.comments.clone();
         self_comments.sort_by(|left, right| {
             left.issue_id
@@ -1346,11 +1425,7 @@ impl Issue {
                 .then_with(|| left.body.cmp(&right.body))
                 .then_with(|| left.id.cmp(&right.id))
         });
-        if self_comments != other_comments {
-            return false;
-        }
-
-        true
+        self_comments == other_comments
     }
 
     /// Check if this issue is a tombstone that has exceeded its TTL.
@@ -2212,6 +2287,94 @@ mod tests {
 
         assert!(issue1.sync_equals(&issue2));
         assert!(issue2.sync_equals(&issue1));
+    }
+
+    #[test]
+    fn test_issue_sync_equals_detects_previously_ignored_field_changes() {
+        // Regression: sync_equals used to compare only ~30 of the ~60 synced
+        // fields, so remote-only edits to fields like `agent_context`,
+        // `metadata`, or gate fields were silently dropped during merge.
+        let mut issue1 = create_test_issue();
+        issue1.agent_context = Some("{\"constraints\":[\"no-foo\"]}".to_string());
+        issue1.metadata = Some("{\"k\":\"v\"}".to_string());
+        issue1.no_history = true;
+        issue1.mol_type = MolType::Swarm;
+        issue1.work_type = WorkType::Mutex;
+        issue1.wisp_type = WispType::Heartbeat;
+        issue1.spec_id = Some("proj.comp".to_string());
+        issue1.started_at = Some(Utc.timestamp_opt(1_700_000_000, 0).unwrap());
+        issue1.source_formula = Some("f(x)".to_string());
+        issue1.source_location = Some("src/lib.rs:10".to_string());
+        issue1.await_type = Some("gate".to_string());
+        issue1.await_id = Some("br-gate".to_string());
+        issue1.timeout_seconds = Some(60);
+        issue1.holder = Some("agent-1".to_string());
+        issue1.hook_bead = Some("br-hook".to_string());
+        issue1.role_bead = Some("br-role".to_string());
+        issue1.agent_state = Some("running".to_string());
+        issue1.role_type = Some("worker".to_string());
+        issue1.rig = Some("rig-a".to_string());
+        issue1.event_kind = Some("ping".to_string());
+        issue1.target = Some("br-target".to_string());
+        issue1.payload = Some("{}".to_string());
+        issue1.crystallizes = true;
+        issue1.bonded_from = vec![BondRef {
+            source_id: "br-src".to_string(),
+            bond_type: "sequential".to_string(),
+            bond_point: None,
+        }];
+        issue1.waiters = vec!["br-waiter".to_string()];
+
+        let issue2 = issue1.clone();
+        assert!(issue1.sync_equals(&issue2));
+
+        // Each previously-ignored field must now be detected. The mutators
+        // are non-capturing, so plain `fn` pointers suffice.
+        type FieldMutator = fn(&mut Issue);
+        let cases: Vec<(&str, FieldMutator)> = vec![
+            ("agent_context", |i| i.agent_context = None),
+            ("metadata", |i| i.metadata = None),
+            ("no_history", |i| i.no_history = false),
+            ("spec_id", |i| i.spec_id = None),
+            ("started_at", |i| i.started_at = None),
+            ("source_formula", |i| i.source_formula = None),
+            ("source_location", |i| i.source_location = None),
+            ("await_type", |i| i.await_type = None),
+            ("await_id", |i| i.await_id = None),
+            ("timeout_seconds", |i| i.timeout_seconds = None),
+            ("holder", |i| i.holder = None),
+            ("hook_bead", |i| i.hook_bead = None),
+            ("role_bead", |i| i.role_bead = None),
+            ("agent_state", |i| i.agent_state = None),
+            ("role_type", |i| i.role_type = None),
+            ("rig", |i| i.rig = None),
+            ("event_kind", |i| i.event_kind = None),
+            ("target", |i| i.target = None),
+            ("payload", |i| i.payload = None),
+            ("crystallizes", |i| i.crystallizes = false),
+            ("bonded_from", |i| i.bonded_from.clear()),
+            ("waiters", |i| i.waiters.clear()),
+        ];
+        for (field, mutate) in cases {
+            let mut changed = issue1.clone();
+            mutate(&mut changed);
+            assert!(
+                !issue1.sync_equals(&changed),
+                "sync_equals must detect change to {field}"
+            );
+        }
+        // Type enums too.
+        let mut changed_type = issue1.clone();
+        changed_type.mol_type = MolType::default();
+        assert!(!issue1.sync_equals(&changed_type));
+        let mut changed_work = issue1.clone();
+        changed_work.work_type = WorkType::default();
+        assert!(!issue1.sync_equals(&changed_work));
+        let mut changed_wisp = issue1.clone();
+        changed_wisp.wisp_type = WispType::default();
+        assert!(!issue1.sync_equals(&changed_wisp));
+        // Sanity: issue2 untouched still equal.
+        assert!(issue1.sync_equals(&issue2));
     }
 
     // ========================================================================

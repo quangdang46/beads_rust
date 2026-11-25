@@ -1,7 +1,8 @@
 //! orphans command implementation.
 //!
 //! Scans git commits for issue ID references and identifies issues
-//! that are still `open/in_progress` but referenced in commits.
+//! that are still active (`open`/`in_progress`/`hooked`/active customs)
+//! but referenced in commits.
 
 use crate::cli::OrphansArgs;
 use crate::cli::commands::close::{self, CloseArgs};
@@ -71,7 +72,7 @@ fn validate_fix_render_mode(args: &OrphansArgs, render_mode: OrphanRenderMode) -
 
 /// Execute the orphans command.
 ///
-/// Scans git log for issue ID references and returns `open/in_progress`
+/// Scans git log for issue ID references and returns active
 /// issues that have been referenced in commits.
 ///
 /// # Errors
@@ -166,11 +167,22 @@ fn execute_inner(
     let render_mode = resolve_render_mode(json, ctx.mode());
     validate_fix_render_mode(args, render_mode)?;
 
-    // Get all open and in_progress issues first. If there are no candidate
-    // issues, no commit reference can become an orphan, so skip the expensive
-    // git history scan entirely.
+    // Candidate set mirrors `Status::is_active()` plus registered custom
+    // statuses that are not `done`/`frozen`: `open`, `in_progress`, `hooked`,
+    // and every active-category custom status. Terminal-category customs are
+    // excluded just like `closed`/`tombstone`. The expanded status list makes
+    // the storage fast-path fall back to `list_issues`, which is correct —
+    // the lean query only knows the legacy open/in_progress pair.
+    let custom_statuses = storage.list_custom_statuses()?;
+    let mut candidate_statuses = vec![Status::Open, Status::InProgress, Status::Hooked];
+    candidate_statuses.extend(
+        custom_statuses
+            .iter()
+            .filter(|cs| cs.is_active_category())
+            .map(|cs| Status::Custom(cs.name.clone())),
+    );
     let filters = ListFilters {
-        statuses: Some(vec![Status::Open, Status::InProgress]),
+        statuses: Some(candidate_statuses),
         ..Default::default()
     };
     let issues = storage.list_orphan_candidate_issues_for_command_output(&filters)?;
@@ -292,7 +304,7 @@ fn execute_inner(
         }
         OrphanRenderMode::Plain => {
             println!(
-                "Orphan issues ({} open/in_progress referenced in commits):",
+                "Orphan issues ({} active referenced in commits):",
                 orphans.len()
             );
             println!();

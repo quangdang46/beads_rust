@@ -47,7 +47,12 @@ pub const ALL_FIELDS: &[&str] = &[
 pub fn escape_field(value: &str) -> String {
     // Mitigate CSV formula injection: prefix dangerous characters with a
     // single-quote so spreadsheets treat the cell as a literal string.
-    if value.starts_with(['=', '+', '-', '@', '\t', '\r', '\n']) {
+    // Check both the raw first char and the first non-whitespace char so
+    // values like `"  =cmd"` cannot slip past the guard.
+    let is_dangerous = |c: char| matches!(c, '=' | '+' | '-' | '@' | '\t' | '\r' | '\n');
+    if value.chars().next().is_some_and(is_dangerous)
+        || value.trim_start().chars().next().is_some_and(is_dangerous)
+    {
         let escaped = value.replace('"', "\"\"");
         return format!("\"'{escaped}\"");
     }
@@ -292,6 +297,15 @@ mod tests {
     #[test]
     fn test_escape_field_newline_prefix() {
         assert_eq!(escape_field("\n=1+1"), "\"'\n=1+1\"");
+    }
+
+    #[test]
+    fn test_escape_field_formula_injection_after_whitespace() {
+        // Leading whitespace must not hide a formula payload.
+        assert_eq!(escape_field("  =1+1"), "\"'  =1+1\"");
+        assert_eq!(escape_field(" \t@cmd"), "\"' \t@cmd\"");
+        // Benign whitespace-prefixed text stays untouched.
+        assert_eq!(escape_field("  plain"), "  plain");
     }
 
     #[test]

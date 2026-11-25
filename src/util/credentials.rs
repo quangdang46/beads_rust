@@ -149,7 +149,17 @@ impl CredentialKey {
     }
 
     fn persist(&self, path: &Path) -> Result<()> {
-        let mut file = fs::File::create(path)?;
+        // Set 0600 at creation time on unix so the key file is never
+        // momentarily world-readable between create() and chmod().
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(path)?;
+        // If the file already existed with looser permissions, tighten them.
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

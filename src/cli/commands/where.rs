@@ -175,6 +175,14 @@ enum JsonlPrefixState {
     Mixed,
 }
 
+/// Upper bound on JSONL lines scanned for prefix detection. `br where` is a
+/// cheap liveness-style probe; scanning a multi-GB issues.jsonl end-to-end
+/// just to find the prefix is not acceptable. The first few hundred records
+/// are representative in practice; a pathological file whose prefix only
+/// diverges past the cap is reported as `Detected` (the common case) rather
+/// than `Mixed`.
+const MAX_PREFIX_SCAN_LINES: usize = 512;
+
 fn inspect_jsonl_prefix(path: &Path) -> JsonlPrefixState {
     if !path.is_file() {
         return JsonlPrefixState::Missing;
@@ -185,8 +193,13 @@ fn inspect_jsonl_prefix(path: &Path) -> JsonlPrefixState {
     };
     let reader = BufReader::new(file);
     let mut detected_prefix: Option<String> = None;
+    let mut lines_scanned = 0usize;
 
     for line in reader.lines() {
+        lines_scanned += 1;
+        if lines_scanned > MAX_PREFIX_SCAN_LINES {
+            break;
+        }
         let Ok(line) = line else {
             continue;
         };

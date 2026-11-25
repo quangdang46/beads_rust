@@ -490,8 +490,12 @@ impl SyncSafetyValidator {
             return Ok(());
         }
 
-        // Canonicalize if possible, otherwise use the path as-is
-        let canonical_path = dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        // Canonicalize if possible. When canonicalize fails (e.g. the path
+        // does not exist yet), fall back to lexical normalization so that
+        // `..`/`.` components cannot smuggle a path outside `beads_dir` past
+        // the `starts_with` check.
+        let canonical_path =
+            dunce::canonicalize(path).unwrap_or_else(|_| Self::lexically_normalize(path));
         let canonical_beads =
             dunce::canonicalize(beads_dir).unwrap_or_else(|_| beads_dir.to_path_buf());
 
@@ -509,6 +513,36 @@ impl SyncSafetyValidator {
         }
 
         Ok(())
+    }
+
+    /// Lexically resolve `.` and `..` components without touching the
+    /// filesystem. Used as the `canonicalize` fallback in
+    /// [`Self::validate_path_containment`]: a non-existent path containing
+    /// `..` must not bypass the containment check.
+    fn lexically_normalize(path: &Path) -> std::path::PathBuf {
+        use std::path::Component;
+        let mut out = std::path::PathBuf::new();
+        for component in path.components() {
+            match component {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    // Only pop a `Normal` component — never `..`, root, or
+                    // prefix. Leading `..` on relative paths is preserved;
+                    // on absolute paths `..` at the root is a no-op.
+                    let can_pop = out
+                        .components()
+                        .next_back()
+                        .is_some_and(|c| matches!(c, Component::Normal(_)));
+                    if can_pop {
+                        out.pop();
+                    } else if !path.is_absolute() && !out.has_root() {
+                        out.push("..");
+                    }
+                }
+                other => out.push(other.as_os_str()),
+            }
+        }
+        out
     }
 
     /// Asserts that sync code paths don't execute git commands.
@@ -1121,6 +1155,76 @@ mod tests {
 
         let result = SyncSafetyValidator::validate_path_containment(&jsonl_path, &beads_dir, false);
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn sync_safety_containment_rejects_dotdot_in_nonexistent_path() {
+        use tempfile::TempDir;
+
+        let temp = TempDir::new().unwrap();
+        let beads_dir = temp.path().join(".beads");
+        std::fs::create_dir_all(&beads_dir).unwrap();
+        // Canonicalize so the lexical fallback path and the canonical
+        // beads_dir share a prefix even when tempdir sits under a symlink
+        // (e.g. /var -> /private/var on macOS).
+        let beads_dir = dunce::canonicalize(&beads_dir).unwrap();
+
+        // Non-existent path that lexically escapes via `..`. canonicalize
+        // fails, so the fallback must resolve `..` before the prefix check.
+        let escape = beads_dir
+            .join("subdir")
+            .join("..")
+            .join("..")
+            .join("evil.jsonl");
+        let result = SyncSafetyValidator::validate_path_containment(&escape, &beads_dir, false);
+        assert!(result.is_err());
+        assert!(
+            result
+                .unwrap_err()
+                .message
+                .contains("outside allowed directory")
+        );
+    }
+
+    #[test]
+    fn sync_safety_containment_allows_dotdot_that_stays_inside() {
+        use tempfile::TempDir;
+
+        let temp = TempDir::new().unwrap();
+        let beads_dir = temp.path().join(".beads");
+        std::fs::create_dir_all(beads_dir.join("subdir")).unwrap();
+        let beads_dir = dunce::canonicalize(&beads_dir).unwrap();
+
+        // `..` that resolves back inside beads_dir must still pass.
+        let inside = beads_dir.join("subdir").join("..").join("issues.jsonl");
+        let result = SyncSafetyValidator::validate_path_containment(&inside, &beads_dir, false);
+        assert!(result.is_ok());
+    }
+
+    #[test]
+    fn sync_safety_lexically_normalize_cases() {
+        use std::path::Path;
+
+        assert_eq!(
+            SyncSafetyValidator::lexically_normalize(Path::new("a/b/../c")),
+            Path::new("a/c")
+        );
+        assert_eq!(
+            SyncSafetyValidator::lexically_normalize(Path::new("a/./b")),
+            Path::new("a/b")
+        );
+        assert_eq!(
+            SyncSafetyValidator::lexically_normalize(Path::new("../a/../b")),
+            Path::new("../b")
+        );
+        assert_eq!(
+            SyncSafetyValidator::lexically_normalize(Path::new("/a/../b")),
+            Path::new("/b")
+        );
+        assert_eq!(
+            SyncSafetyValidator::lexically_normalize(Path::new("/../a")),
+            Path::new("/a")
+        );
     }
 
     #[test]
