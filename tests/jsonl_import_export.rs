@@ -3,8 +3,8 @@ mod common;
 use beads_rust::model::{Comment, DependencyType, Issue, Priority, Status};
 use beads_rust::storage::SqliteStorage;
 use beads_rust::sync::{
-    ExportConfig, ImportConfig, export_to_jsonl, finalize_export, import_from_jsonl,
-    read_issues_from_jsonl,
+    ExportConfig, ImportConfig, auto_flush, compute_staleness, export_to_jsonl, finalize_export,
+    import_from_jsonl, read_issues_from_jsonl,
 };
 use chrono::{Duration, TimeZone, Utc};
 use common::fixtures;
@@ -654,5 +654,184 @@ fn import_rejects_invalid_id_format() {
     assert!(
         err.contains("Validation failed"),
         "Expected validation error, got: {err}"
+    );
+}
+
+// ===== Regression Tests: import hardening =====
+
+#[test]
+fn import_skip_reconciles_relation_only_changes() {
+    // `content_hash` excludes labels/deps/comments, so a JSONL edit that
+    // changed ONLY relations used to hit `CollisionAction::Skip` (equal
+    // timestamps), drop the relation change, and then mark `needs_flush` so
+    // the next auto-flush overwrote the JSONL edit. The skip path must now
+    // reconcile relations against the stored row.
+    let mut storage = SqliteStorage::open_memory().unwrap();
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("issues.jsonl");
+
+    let mut issue = issue_with_id("test-rel1", "Relation drift");
+    issue.labels = vec!["old-label".to_string()];
+    fs::write(
+        &path,
+        format!("{}\n", serde_json::to_string(&issue).unwrap()),
+    )
+    .unwrap();
+    import_from_jsonl(&mut storage, &path, &ImportConfig::default(), Some("test-")).unwrap();
+    assert_eq!(
+        storage.get_labels("test-rel1").unwrap(),
+        vec!["old-label".to_string()]
+    );
+
+    // Identical content and timestamps; only the label set differs.
+    issue.labels = vec!["new-label".to_string()];
+    fs::write(
+        &path,
+        format!("{}\n", serde_json::to_string(&issue).unwrap()),
+    )
+    .unwrap();
+    let result =
+        import_from_jsonl(&mut storage, &path, &ImportConfig::default(), Some("test-")).unwrap();
+    assert_eq!(result.skipped_count, 1);
+    assert_eq!(result.imported_count, 0);
+
+    assert_eq!(
+        storage.get_labels("test-rel1").unwrap(),
+        vec!["new-label".to_string()],
+        "skipped import must still reconcile relation-only changes"
+    );
+    // NOTE: `needs_flush`/export-hash certification is not asserted here —
+    // `Issue::sync_equals` currently compares fields that do not round-trip
+    // through SQLite yet (in-flight storage work), so certification stays
+    // pending regardless of relation reconciliation.
+}
+
+#[test]
+fn import_skip_tombstone_does_not_reconcile_relations() {
+    // Tombstone protection must keep skipping without touching relations:
+    // a tombstoned row is never resurrected or modified by import.
+    let mut storage = SqliteStorage::open_memory().unwrap();
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("issues.jsonl");
+
+    let mut tombstone = issue_with_id("test-trel", "Tombstone relations");
+    tombstone.status = Status::Tombstone;
+    tombstone.deleted_at = Some(Utc::now());
+    tombstone.labels = vec!["kept".to_string()];
+    storage.create_issue(&tombstone, "tester").unwrap();
+
+    let mut incoming = issue_with_id("test-trel", "Tombstone relations");
+    incoming.status = Status::Open;
+    incoming.updated_at = Utc::now() + Duration::hours(1);
+    incoming.labels = vec!["resurrected".to_string()];
+    fs::write(
+        &path,
+        format!("{}\n", serde_json::to_string(&incoming).unwrap()),
+    )
+    .unwrap();
+
+    let result =
+        import_from_jsonl(&mut storage, &path, &ImportConfig::default(), Some("test-")).unwrap();
+    assert_eq!(result.tombstone_skipped, 1);
+    assert_eq!(
+        storage.get_labels("test-trel").unwrap(),
+        vec!["kept".to_string()]
+    );
+}
+
+#[test]
+fn import_collapses_redundant_content_hash_duplicates_onto_same_row() {
+    // Two records with different ids but identical content share a
+    // `content_hash`. When that hash already exists in the DB, BOTH records
+    // Phase-3 match the same stored row — the second used to Update/Skip it
+    // again in sequence (double-processing, last-writer ambiguity). It is
+    // now collapsed to a Skip whose relations are still reconciled.
+    // Distinct ids with identical content and NO matching stored row still
+    // coexist (covered by `test_import_keeps_distinct_ids_with_identical_content`).
+    let mut storage = SqliteStorage::open_memory().unwrap();
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("issues.jsonl");
+
+    let mut stored = issue_with_id("test-dup-x", "Shared content");
+    stored.updated_at = Utc::now() - Duration::hours(2);
+    storage.create_issue(&stored, "tester").unwrap();
+
+    let mut first = issue_with_id("test-dup-p", "Shared content");
+    first.updated_at = Utc::now() - Duration::hours(1);
+    first.labels = vec!["first".to_string()];
+    let mut second = issue_with_id("test-dup-q", "Shared content");
+    second.updated_at = Utc::now();
+    second.labels = vec!["second".to_string()];
+    fs::write(
+        &path,
+        format!(
+            "{}\n{}\n",
+            serde_json::to_string(&first).unwrap(),
+            serde_json::to_string(&second).unwrap()
+        ),
+    )
+    .unwrap();
+
+    import_from_jsonl(&mut storage, &path, &ImportConfig::default(), Some("test-")).unwrap();
+
+    // Neither duplicate id gets its own row: both collapsed onto test-dup-x.
+    assert!(storage.get_issue("test-dup-p").unwrap().is_none());
+    assert!(storage.get_issue("test-dup-q").unwrap().is_none());
+    assert!(storage.get_issue("test-dup-x").unwrap().is_some());
+    // Relations reconcile deterministically: the later record wins.
+    assert_eq!(
+        storage.get_labels("test-dup-x").unwrap(),
+        vec!["second".to_string()]
+    );
+}
+
+#[test]
+fn auto_flush_hash_stable_with_noncanonical_jsonl_whitespace() {
+    // A foreign tool (or hand edit) can leave non-canonical whitespace in
+    // issues.jsonl. The export-side hash and `compute_jsonl_hash` must agree
+    // on the canonical form, or `jsonl_newer` stays true forever and every
+    // read triggers a spurious auto-import.
+    let temp = TempDir::new().unwrap();
+    let beads_dir = temp.path().join(".beads");
+    fs::create_dir_all(&beads_dir).unwrap();
+    let db_path = beads_dir.join("beads.db");
+    let jsonl_path = beads_dir.join("issues.jsonl");
+
+    let mut storage = SqliteStorage::open(&db_path).unwrap();
+
+    // Import a JSONL whose only record carries leading/trailing spaces.
+    let mut issue = issue_with_id("test-messy", "Messy whitespace");
+    issue.labels = vec!["keep".to_string()];
+    let line = format!("  {}   \n", serde_json::to_string(&issue).unwrap());
+    fs::write(&jsonl_path, &line).unwrap();
+    import_from_jsonl(
+        &mut storage,
+        &jsonl_path,
+        &ImportConfig::default(),
+        Some("test-"),
+    )
+    .unwrap();
+
+    // Dirty a second issue so auto-flush takes the incremental
+    // existing-line path, which preserves the untouched messy line.
+    let dirty = issue_with_id("test-dirty2", "Dirty second");
+    storage.create_issue(&dirty, "tester").unwrap();
+    let flush = auto_flush(&mut storage, &beads_dir, &jsonl_path, false).unwrap();
+    assert!(flush.flushed);
+
+    // The untouched line must have been preserved byte-for-byte (spaces
+    // included), proving the incremental path ran. `lines()` keeps interior
+    // and trailing spaces, so compare against the line minus only its `\n`.
+    let expected_line = line.strip_suffix('\n').unwrap();
+    let contents = fs::read_to_string(&jsonl_path).unwrap();
+    assert!(
+        contents.lines().any(|l| l == expected_line),
+        "incremental flush should preserve the untouched line verbatim: {contents:?}"
+    );
+
+    let staleness = compute_staleness(&storage, &jsonl_path).unwrap();
+    assert!(
+        !staleness.jsonl_newer,
+        "non-canonical whitespace must not cause perpetual jsonl_newer"
     );
 }

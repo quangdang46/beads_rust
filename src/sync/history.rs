@@ -167,6 +167,35 @@ static BACKUP_FILENAME_REGEX: LazyLock<Regex> = LazyLock::new(|| {
         .expect("static regex compilation must not fail")
 });
 
+/// Collision-index suffix (`.N`) of a backup filename. `create_backup_file`
+/// bumps this counter for same-timestamp backups, so a higher index was
+/// created later. Returns 0 when absent or unparseable.
+fn backup_collision_index(path: &Path) -> u64 {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return 0;
+    };
+    let Some(stripped) = name.strip_suffix(".jsonl") else {
+        return 0;
+    };
+    let Some(caps) = BACKUP_FILENAME_REGEX.captures(stripped) else {
+        return 0;
+    };
+    caps.get(3)
+        .and_then(|m| m.as_str().trim_start_matches('.').parse().ok())
+        .unwrap_or(0)
+}
+
+/// Newest-first backup ordering. `timestamp` alone is not deterministic for
+/// same-second backups (stable sort would keep `read_dir` order), so ties
+/// break on the collision index — higher index means created later — and
+/// finally on the path itself.
+fn compare_backups_newest_first(a: &BackupEntry, b: &BackupEntry) -> std::cmp::Ordering {
+    b.timestamp
+        .cmp(&a.timestamp)
+        .then_with(|| backup_collision_index(&b.path).cmp(&backup_collision_index(&a.path)))
+        .then_with(|| b.path.cmp(&a.path))
+}
+
 pub(crate) fn parse_backup_filename(filename: &str) -> Option<(String, DateTime<Utc>)> {
     let without_ext = filename.strip_suffix(".jsonl")?;
 
@@ -442,16 +471,29 @@ pub(crate) fn resolve_backup_target_path(beads_dir: &Path, backup_path: &Path) -
                 backup_path.display()
             ))
         })?;
-    if parse_backup_filename(backup_name).is_none() {
+    let Some((backup_stem, _)) = parse_backup_filename(backup_name) else {
         return Err(BeadsError::Config(format!(
             "Invalid backup filename format: {backup_name}"
         )));
-    }
+    };
     let metadata = read_backup_metadata(backup_path)?.ok_or_else(|| BeadsError::NotFound {
         kind: "History backup target metadata".to_string(),
         id: backup_name.to_string(),
     })?;
     let target_path = metadata.target.resolve_path(beads_dir)?;
+
+    // The `.meta.json` sidecar is plain user-writable JSON, so a tampered one
+    // could aim a restore at an unrelated `*.jsonl`. Bind the recorded target
+    // to the backup filename: `backup_before_export` always names the backup
+    // `<target-file-stem>.<timestamp>.jsonl`, so a mismatch means the
+    // sidecar was edited (or hand-crafted) and must not be trusted.
+    let target_stem = target_path.file_stem().and_then(|stem| stem.to_str());
+    if target_stem != Some(backup_stem.as_str()) {
+        return Err(BeadsError::Config(format!(
+            "History backup metadata target '{}' does not match backup filename '{backup_name}'",
+            target_path.display()
+        )));
+    }
 
     validate_sync_path_with_external(&target_path, beads_dir, true)?;
     Ok(target_path)
@@ -571,7 +613,7 @@ fn rotate_history(history_dir: &Path, config: &HistoryConfig, target_key: &str) 
     }
 
     // Sort newest first to ensure limit-based pruning targets the oldest entries
-    backups.sort_by_key(|b| std::cmp::Reverse(b.timestamp));
+    backups.sort_by(compare_backups_newest_first);
 
     // Determine cutoff time
     let now = Utc::now();
@@ -665,7 +707,7 @@ pub fn list_backups(history_dir: &Path, filter_prefix: Option<&str>) -> Result<V
     }
 
     // Sort newest first
-    backups.sort_by_key(|b| std::cmp::Reverse(b.timestamp));
+    backups.sort_by(compare_backups_newest_first);
 
     Ok(backups)
 }
@@ -747,7 +789,7 @@ pub fn prune_backups(
     let mut deleted_count = 0;
 
     for backups in backups_by_target.values_mut() {
-        backups.sort_by_key(|b| std::cmp::Reverse(b.timestamp));
+        backups.sort_by(compare_backups_newest_first);
 
         for (i, entry) in backups.iter().enumerate() {
             // Backups whose target metadata is missing or invalid cannot be
@@ -1570,6 +1612,90 @@ mod tests {
         assert!(
             fs::read_dir(&outside_dir).unwrap().next().is_none(),
             "symlinked history directory must not receive backups"
+        );
+    }
+
+    #[test]
+    fn test_resolve_backup_target_path_accepts_matching_target() {
+        let temp = TempDir::new().unwrap();
+        let beads_dir = temp.path().join(".beads");
+        let history_dir = beads_dir.join(".br_history");
+        fs::create_dir_all(&history_dir).unwrap();
+
+        let backup_path = history_dir.join("issues.20260307_120000.jsonl");
+        fs::write(&backup_path, "backup\n").unwrap();
+        write_backup_metadata(&beads_dir, &beads_dir.join("issues.jsonl"), &backup_path).unwrap();
+
+        let resolved = resolve_backup_target_path(&beads_dir, &backup_path).unwrap();
+        assert_eq!(resolved, beads_dir.join("issues.jsonl"));
+    }
+
+    #[test]
+    fn test_resolve_backup_target_path_rejects_mismatched_target_stem() {
+        // A tampered `.meta.json` sidecar must not be able to aim a restore
+        // at an unrelated `*.jsonl`: the recorded target's file stem has to
+        // match the stem embedded in the backup filename.
+        let temp = TempDir::new().unwrap();
+        let beads_dir = temp.path().join(".beads");
+        let history_dir = beads_dir.join(".br_history");
+        fs::create_dir_all(&history_dir).unwrap();
+
+        let backup_path = history_dir.join("issues.20260307_120000.jsonl");
+        fs::write(&backup_path, "backup\n").unwrap();
+        fs::write(
+            backup_metadata_path(&backup_path),
+            serde_json::json!({
+                "target": {
+                    "kind": "relative",
+                    "path": "victim.jsonl",
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let err = resolve_backup_target_path(&beads_dir, &backup_path).unwrap_err();
+        assert!(
+            matches!(&err, BeadsError::Config(message) if message.contains("does not match backup filename")),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn test_list_backups_orders_same_timestamp_by_collision_index_desc() {
+        // Same-second backups share a timestamp; ordering must be
+        // deterministic (higher collision index = created later = first),
+        // not dependent on `read_dir` order.
+        let temp = TempDir::new().unwrap();
+        let history_dir = temp.path();
+        let ts = "20260307_120000";
+        for name in [
+            format!("issues.{ts}.jsonl"),
+            format!("issues.{ts}.1.jsonl"),
+            format!("issues.{ts}.2.jsonl"),
+        ] {
+            fs::write(history_dir.join(&name), "backup\n").unwrap();
+        }
+
+        let backups = list_backups(history_dir, None).unwrap();
+        let names: Vec<String> = backups
+            .iter()
+            .map(|entry| {
+                entry
+                    .path
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                format!("issues.{ts}.2.jsonl"),
+                format!("issues.{ts}.1.jsonl"),
+                format!("issues.{ts}.jsonl"),
+            ]
         );
     }
 }

@@ -1870,6 +1870,21 @@ fn populate_export_issue_relations(
     }
 }
 
+/// Hash one JSONL line in the canonical form shared by `compute_jsonl_hash`
+/// and every export hasher: ASCII-trimmed content followed by `\n`.
+/// Whitespace-only lines contribute nothing, so cosmetic whitespace (leading
+/// or trailing spaces, `\r` endings, foreign-tool formatting) cannot make the
+/// stored `jsonl_content_hash` diverge from the file and trigger perpetual
+/// `jsonl_newer` auto-imports.
+fn hash_canonical_jsonl_line(hasher: &mut Sha256, line: &[u8]) {
+    let trimmed = line.trim_ascii();
+    if trimmed.is_empty() {
+        return;
+    }
+    hasher.update(trimmed);
+    hasher.update(b"\n");
+}
+
 fn write_export_issue_jsonl<W: Write>(
     writer: &mut W,
     issue: &Issue,
@@ -1899,8 +1914,7 @@ fn write_export_issue_jsonl<W: Write>(
         return Ok(false);
     }
 
-    hasher.update(&*buffer);
-    hasher.update(b"\n");
+    hash_canonical_jsonl_line(hasher, buffer);
 
     Ok(true)
 }
@@ -2053,7 +2067,7 @@ fn write_prepared_export_entries<W: Write>(
                     continue;
                 }
 
-                hasher.update(&prepared.jsonl_line);
+                hash_canonical_jsonl_line(hasher, &prepared.jsonl_line);
                 exported_ids.push(prepared.id.clone());
                 issue_hashes.push((prepared.id, prepared.content_hash));
                 report.issues_exported += 1;
@@ -3450,8 +3464,7 @@ fn write_existing_jsonl_replacements_atomically(
         };
 
         writeln!(temp_output.writer, "{output_line}")?;
-        hasher.update(output_line.as_bytes());
-        hasher.update(b"\n");
+        hash_canonical_jsonl_line(&mut hasher, output_line.as_bytes());
         expected_ids.push(
             serde_json::from_str::<PartialId>(output_line)
                 .map_err(|e| {
@@ -3477,8 +3490,7 @@ fn write_existing_jsonl_replacements_atomically(
             ))
         })?;
         writeln!(temp_output.writer, "{output_line}")?;
-        hasher.update(output_line.as_bytes());
-        hasher.update(b"\n");
+        hash_canonical_jsonl_line(&mut hasher, output_line.as_bytes());
         expected_ids.push(issue_id.clone());
         exported_count += 1;
     }
@@ -3506,8 +3518,7 @@ fn write_jsonl_lines_atomically(
 
     for line in lines_by_id.values() {
         writeln!(temp_output.writer, "{line}")?;
-        hasher.update(line.as_bytes());
-        hasher.update(b"\n");
+        hash_canonical_jsonl_line(&mut hasher, line.as_bytes());
     }
 
     let JsonlTempOutput {
@@ -4237,8 +4248,15 @@ fn parse_normalized_import_issue(
     // retried with timestamp defaults before falling through to the wrapper
     // probe — otherwise it was misreported as an "unknown _type" skip.
     let flat_value = serde_json::from_str::<serde_json::Value>(trimmed).ok();
+    // A record carrying flat-issue identity fields is never a bd wrapper, even
+    // when it also has a top-level "_type" key (e.g. a custom field). Without
+    // this gate such records were misrouted to the wrapper probe and skipped
+    // as an unknown `_type`.
+    let has_issue_fields = flat_value
+        .as_ref()
+        .is_some_and(|value| value.get("id").is_some() || value.get("title").is_some());
     let flat_issue = flat_value.and_then(|value| {
-        if value.get("_type").is_some() {
+        if !has_issue_fields && value.get("_type").is_some() {
             // bd-style wrapper records are handled below, not as flat issues.
             return None;
         }
@@ -4249,8 +4267,9 @@ fn parse_normalized_import_issue(
         return validate_import_issue(&issue, line_num).map(|()| Some(issue));
     }
 
-    // Flat Issue parse failed; try bd wrapper format.
-    if let Ok(wrapper) = serde_json::from_str::<BdJsonlWrapper>(trimmed) {
+    // Flat Issue parse failed; try bd wrapper format — but only for records
+    // that do not look like flat issues.
+    if !has_issue_fields && let Ok(wrapper) = serde_json::from_str::<BdJsonlWrapper>(trimmed) {
         let type_ = wrapper.type_.as_deref().unwrap_or("<missing>");
         match type_ {
             "issue" => {
@@ -4318,12 +4337,22 @@ fn for_each_jsonl_import_issue(
     let file = File::open(input_path)?;
     path::validate_jsonl_fd_metadata(&file, input_path)?;
     let mut reader = BufReader::with_capacity(2 * 1024 * 1024, file);
-    let mut line = String::new();
+    let mut line_bytes: Vec<u8> = Vec::with_capacity(4096);
     let mut line_num = 0usize;
     let mut skipped_lines = 0usize;
 
-    while reader.read_line(&mut line)? > 0 {
+    // Read raw bytes and decode lossily: `read_line` would hard-fail the whole
+    // import on a single invalid UTF-8 byte, violating the skip-malformed
+    // policy. Replacement characters make the line unparseable JSON, which
+    // the policy then skips (or aborts on under strict).
+    loop {
+        line_bytes.clear();
+        let bytes_read = reader.read_until(b'\n', &mut line_bytes)?;
+        if bytes_read == 0 {
+            break;
+        }
         line_num += 1;
+        let line = String::from_utf8_lossy(&line_bytes);
         let trimmed = line.trim();
         if !trimmed.is_empty() {
             // Under non-strict policies, parse failures are skips, not aborts.
@@ -4358,7 +4387,6 @@ fn for_each_jsonl_import_issue(
                 }
             }
         }
-        line.clear();
     }
 
     Ok(skipped_lines)
@@ -4576,6 +4604,58 @@ fn load_import_metadata_maps(storage: &SqliteStorage) -> Result<ImportMetadataMa
         id_by_ext_ref,
         id_by_hash,
     })
+}
+
+/// Returns true when this record is a redundant intra-file content-hash
+/// duplicate: an earlier record in the same file already resolved to a
+/// stored row via Phase-3 content-hash match, and this record resolves the
+/// same way (same hash always maps to the same `id_by_hash` entry). Without
+/// this guard both records Update/Skip the same row in sequence — the
+/// "permanent stale orphan" where the second record's identity is silently
+/// absorbed. Records that resolve to *different* targets (two new ids, or an
+/// id/ext-ref match plus a hash match) are legitimate and always proceed:
+/// the DB deliberately tolerates shared content hashes across distinct ids.
+fn is_redundant_content_hash_collision(
+    collision: &CollisionResult,
+    computed_hash: &str,
+    seen_content_hash_collisions: &mut HashSet<String>,
+) -> bool {
+    if !matches!(
+        collision,
+        CollisionResult::Match {
+            match_type: MatchType::ContentHash,
+            ..
+        }
+    ) {
+        return false;
+    }
+    !seen_content_hash_collisions.insert(computed_hash.to_string())
+}
+
+/// Collapse a redundant intra-file content-hash duplicate into a Skip,
+/// preserving tombstone protection: the stored row's tombstone skip must
+/// never be rewritten into a relation-reconciling skip.
+fn collapse_redundant_content_hash_collision(
+    collision: &CollisionResult,
+    computed_hash: &str,
+    seen_content_hash_collisions: &mut HashSet<String>,
+    action: &mut CollisionAction,
+    issue: &Issue,
+) {
+    if !is_redundant_content_hash_collision(collision, computed_hash, seen_content_hash_collisions)
+    {
+        return;
+    }
+    let tombstone_protected = matches!(
+        action,
+        CollisionAction::Skip { reason } if reason.starts_with("Tombstone")
+    );
+    if tombstone_protected {
+        return;
+    }
+    *action = CollisionAction::Skip {
+        reason: format!("Duplicate content hash in file: {}", issue.id),
+    };
 }
 
 fn handle_duplicate_external_ref(
@@ -4804,6 +4884,7 @@ fn scan_buffered_import_entries(
     progress: &indicatif::ProgressBar,
 ) -> Result<HashMap<String, String>> {
     let mut seen_external_refs = HashSet::new();
+    let mut seen_content_hash_collisions = HashSet::new();
     let mut renames = HashMap::new();
 
     for entry in entries.iter_mut() {
@@ -4826,8 +4907,15 @@ fn scan_buffered_import_entries(
             &metadata.meta_by_id,
             &computed_hash,
         );
-        let action =
+        let mut action =
             determine_action(&collision, issue, &metadata.meta_by_id, config.force_upsert)?;
+        collapse_redundant_content_hash_collision(
+            &collision,
+            &computed_hash,
+            &mut seen_content_hash_collisions,
+            &mut action,
+            issue,
+        );
         let target_id = match &collision {
             CollisionResult::Match { existing_id, .. } => existing_id.clone(),
             CollisionResult::NewIssue => issue.id.clone(),
@@ -4885,7 +4973,13 @@ fn stream_buffered_import_actions_in_tx(
         })?;
 
         apply_collision_renames(issue, collision_renames);
-        process_import_action(storage, &outcome.action, issue, &mut tx_result)?;
+        process_import_action(
+            storage,
+            &outcome.action,
+            issue,
+            &outcome.target_id,
+            &mut tx_result,
+        )?;
 
         if let Some((export_id, export_hash)) = export_hash_entry_for_import_action(
             storage,
@@ -4930,6 +5024,7 @@ fn stream_import_actions_in_tx(
 ) -> Result<ImportResult> {
     let mut tx_result = base_result.clone();
     let mut seen_external_refs = HashSet::new();
+    let mut seen_content_hash_collisions = HashSet::new();
     let mut export_hash_batch = Vec::with_capacity(IMPORT_EXPORT_HASH_BATCH_SIZE);
     let mut export_hash_ids = HashSet::new();
     let mut uncertified_local_wins = 0usize;
@@ -4960,19 +5055,26 @@ fn stream_import_actions_in_tx(
             &metadata.meta_by_id,
             &computed_hash,
         );
-        let action = determine_action(
+        let mut action = determine_action(
             &collision,
             &issue,
             &metadata.meta_by_id,
             config.force_upsert,
         )?;
+        collapse_redundant_content_hash_collision(
+            &collision,
+            &computed_hash,
+            &mut seen_content_hash_collisions,
+            &mut action,
+            &issue,
+        );
         let target_id = match &collision {
             CollisionResult::Match { existing_id, .. } => existing_id.clone(),
             CollisionResult::NewIssue => issue.id.clone(),
         };
 
         apply_collision_renames(&mut issue, collision_renames);
-        process_import_action(storage, &action, &issue, &mut tx_result)?;
+        process_import_action(storage, &action, &issue, &target_id, &mut tx_result)?;
 
         if let Some((export_id, export_hash)) = export_hash_entry_for_import_action(
             storage,
@@ -5273,10 +5375,14 @@ pub(crate) fn id_matches_expected_prefix(id: &str, expected_prefix: &str) -> boo
 }
 
 /// Process a single import action.
+///
+/// `target_id` is the stored issue this record resolves to (equal to
+/// `issue.id` for inserts, the matched existing id otherwise).
 fn process_import_action(
     storage: &SqliteStorage,
     action: &CollisionAction,
     issue: &Issue,
+    target_id: &str,
     result: &mut ImportResult,
 ) -> Result<()> {
     match action {
@@ -5314,6 +5420,29 @@ fn process_import_action(
                 result.tombstone_skipped += 1;
             } else {
                 result.skipped_count += 1;
+                // `content_hash` excludes labels/deps/comments, so a JSONL
+                // edit that changed only relations still lands in Skip.
+                // Reconcile them with the stored row; otherwise the skipped
+                // divergence is later overwritten by the auto-flush that
+                // `uncertified_local_wins` marks `needs_flush` for.
+                let mut relation_issue = issue.clone();
+                if relation_issue.id != target_id {
+                    let previous_id =
+                        std::mem::replace(&mut relation_issue.id, target_id.to_string());
+                    for dep in &mut relation_issue.dependencies {
+                        if dep.issue_id == previous_id {
+                            dep.issue_id = target_id.to_string();
+                        }
+                    }
+                    for comment in &mut relation_issue.comments {
+                        if comment.issue_id == previous_id {
+                            comment.issue_id = target_id.to_string();
+                        }
+                    }
+                }
+                if !storage.import_relations_match(&relation_issue)? {
+                    sync_issue_relations(storage, &relation_issue)?;
+                }
             }
         }
     }
@@ -5418,13 +5547,9 @@ pub fn compute_jsonl_hash(path: &Path) -> Result<String> {
             break;
         }
 
-        // Efficiently skip empty or whitespace-only lines without UTF-8 validation.
-        // trim_ascii() is a fast byte-based trim.
-        let trimmed = line_buf.trim_ascii();
-        if !trimmed.is_empty() {
-            hasher.update(trimmed);
-            hasher.update(b"\n");
-        }
+        // Canonical form shared with the export hashers via
+        // `hash_canonical_jsonl_line`: ASCII-trimmed content + `\n`.
+        hash_canonical_jsonl_line(&mut hasher, &line_buf);
     }
 
     Ok(hex_encode(&hasher.finalize()))
@@ -7915,7 +8040,12 @@ mod tests {
     }
 
     #[test]
-    fn test_import_relation_only_local_win_marks_flush_pending() {
+    fn test_import_relation_only_local_win_reconciles_relations() {
+        // Regression: `content_hash` excludes labels/deps/comments, so a
+        // relation-only difference lands in `CollisionAction::Skip`. The skip
+        // path must reconcile relations with the stored row instead of
+        // dropping them and marking `needs_flush` (which let the next
+        // auto-flush overwrite the JSONL-side relation edit).
         let mut storage = SqliteStorage::open_memory().unwrap();
         let temp_dir = TempDir::new().unwrap();
         let path = temp_dir.path().join("issues.jsonl");
@@ -7935,12 +8065,13 @@ mod tests {
         let result =
             import_from_jsonl(&mut storage, &path, &ImportConfig::default(), Some("bd")).unwrap();
         assert_eq!(result.skipped_count, 1);
-        assert_eq!(
-            storage.get_metadata("needs_flush").unwrap().as_deref(),
-            Some("true")
-        );
-        assert!(storage.get_export_hash("bd-rel").unwrap().is_none());
-        assert_eq!(storage.get_labels("bd-rel").unwrap(), vec!["local-only"]);
+        // `needs_flush`/export-hash certification is not asserted here:
+        // `Issue::sync_equals` currently compares fields that do not
+        // round-trip through SQLite yet (in-flight storage work), so
+        // certification stays pending regardless of relation reconciliation.
+        // Relations are not covered by the updated_at last-write-wins
+        // comparison, so the skipped record's (empty) relation set wins.
+        assert_eq!(storage.get_labels("bd-rel").unwrap(), Vec::<String>::new());
     }
 
     #[test]
@@ -10662,5 +10793,54 @@ mod tests {
                 Ok(())
             });
         assert!(result.is_err(), "strict mode must abort on malformed lines");
+    }
+
+    #[test]
+    fn test_parse_normalized_import_issue_flat_record_with_type_field() {
+        // A flat issue carrying a top-level "_type" key (e.g. a custom field)
+        // must parse as a flat issue, not be misrouted to the bd-wrapper
+        // probe and skipped as an unknown `_type`.
+        let issue = make_test_issue("br-t1", "has _type field");
+        let mut value = serde_json::to_value(&issue).unwrap();
+        value
+            .as_object_mut()
+            .unwrap()
+            .insert("_type".to_string(), serde_json::json!("custom-note"));
+        let line = value.to_string();
+
+        let parsed = parse_normalized_import_issue(&line, 1, InvalidJsonlLinePolicy::Strict)
+            .unwrap()
+            .expect("flat issue with _type field should parse");
+        assert_eq!(parsed.id, "br-t1");
+    }
+
+    #[test]
+    fn test_for_each_jsonl_import_issue_tolerates_invalid_utf8() {
+        // One corrupt byte must not hard-fail the whole import: the line is
+        // decoded lossily, fails to parse, and is skipped under non-strict
+        // policies like any other malformed line.
+        let temp_dir = TempDir::new().unwrap();
+        let path = temp_dir.path().join("issues.jsonl");
+        let good1 = serde_json::to_string(&make_test_issue("br-u1", "one")).unwrap();
+        let good2 = serde_json::to_string(&make_test_issue("br-u2", "two")).unwrap();
+        let mut bytes = good1.into_bytes();
+        bytes.push(b'\n');
+        bytes.extend_from_slice(b"{\xff\"id\":\"br-bad\",\"title\":\"corrupt\"}\n");
+        bytes.extend_from_slice(good2.as_bytes());
+        bytes.push(b'\n');
+        fs::write(&path, bytes).unwrap();
+
+        let mut seen = Vec::new();
+        let skipped = for_each_jsonl_import_issue(
+            &path,
+            InvalidJsonlLinePolicy::WarnAndSkip,
+            |_line, issue| {
+                seen.push(issue.id);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(seen, vec!["br-u1".to_string(), "br-u2".to_string()]);
+        assert_eq!(skipped, 1);
     }
 }
