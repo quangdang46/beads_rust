@@ -3151,6 +3151,10 @@ fn find_post_import_fk_violation(storage: &SqliteStorage) -> Result<Option<(Stri
         ("export_hashes", "issue_id"),
         ("blocked_issues_cache", "issue_id"),
         ("child_counters", "parent_id"),
+        ("close_metadata", "issue_id"),
+        ("gate_results", "issue_id"),
+        ("gate_waiters", "issue_id"),
+        ("interactions", "issue_id"),
     ];
 
     for (table, column) in fk_backed_tables {
@@ -4392,8 +4396,12 @@ fn collect_import_validation_plan_buffered(
     expected_prefix: Option<&str>,
 ) -> Result<(ImportValidationPlan, Vec<Issue>)> {
     let mut buffer = Vec::new();
-    let plan =
-        collect_import_validation_plan_inner(input_path, config, expected_prefix, Some(&mut buffer))?;
+    let plan = collect_import_validation_plan_inner(
+        input_path,
+        config,
+        expected_prefix,
+        Some(&mut buffer),
+    )?;
     Ok((plan, buffer))
 }
 
@@ -4818,12 +4826,8 @@ fn scan_buffered_import_entries(
             &metadata.meta_by_id,
             &computed_hash,
         );
-        let action = determine_action(
-            &collision,
-            issue,
-            &metadata.meta_by_id,
-            config.force_upsert,
-        )?;
+        let action =
+            determine_action(&collision, issue, &metadata.meta_by_id, config.force_upsert)?;
         let target_id = match &collision {
             CollisionResult::Match { existing_id, .. } => existing_id.clone(),
             CollisionResult::NewIssue => issue.id.clone(),
@@ -5152,7 +5156,10 @@ pub fn import_from_jsonl(
     let collision_renames = if use_buffered_import {
         let mut entries: Vec<BufferedImportEntry> = buffered_issues
             .into_iter()
-            .map(|issue| BufferedImportEntry { issue, outcome: None })
+            .map(|issue| BufferedImportEntry {
+                issue,
+                outcome: None,
+            })
             .collect();
         let scan_progress = create_progress_bar(
             validation_plan.record_count as u64,

@@ -285,10 +285,7 @@ fn append_issue_id_membership_filter(
     let mut clauses: Vec<String> = Vec::new();
 
     // Exact IDs use IN (...) — case-sensitive, matching the client filter.
-    let exact: Vec<&String> = issue_ids
-        .iter()
-        .filter(|id| !id.contains('*'))
-        .collect();
+    let exact: Vec<&String> = issue_ids.iter().filter(|id| !id.contains('*')).collect();
     for chunk in exact.chunks(SQLITE_VAR_LIMIT) {
         let placeholders: Vec<String> = chunk.iter().map(|_| "?".to_string()).collect();
         clauses.push(format!("id IN ({})", placeholders.join(",")));
@@ -368,28 +365,33 @@ fn append_list_pushdown_filters(
     }
 }
 
-/// Append WHERE clauses for metadata key=value filtering using LIKE on the
-/// JSON text column. Each entry in `filters` is either:
+/// Append WHERE clauses for metadata key=value filtering. Each entry in
+/// `filters` is either:
 /// - `"key=value"` — match metadata that contains the key with the given value
 /// - Bare key — match metadata that contains the key (presence check)
 ///
-/// Uses LIKE instead of json_extract because SQLite's JSON1 extension is not
-/// available in all builds. Both `"key":"value"` and `"key": "value"` JSON
-/// whitespace formats are handled.
+/// Uses `instr()` (case-sensitive substring) instead of LIKE: LIKE is
+/// case-insensitive in SQLite, so `env=prod` falsely matched `"ENV":"PROD"`,
+/// and its `%`/`_` wildcards complicated escaping. `instr` needs no escaping,
+/// and JSON string values always backslash-escape inner quotes, so the
+/// `"key":"value"` needle cannot match inside a string value. Both
+/// `"key":"value"` and `"key": "value"` JSON whitespace formats are handled.
 fn append_metadata_filter(sql: &mut String, params: &mut Vec<SqlValue>, filters: &[String]) {
     for filter in filters {
         if let Some(eq_pos) = filter.find('=') {
-            let key = escape_like_pattern(&filter[..eq_pos]);
-            let value = escape_like_pattern(&filter[eq_pos + 1..]);
+            let key = &filter[..eq_pos];
+            let value = &filter[eq_pos + 1..];
             // Match both "key":"value" and "key": "value" formats
-            sql.push_str(" AND (metadata LIKE ? ESCAPE '\\' OR metadata LIKE ? ESCAPE '\\')");
-            params.push(SqlValue::from(format!("%\"{key}\":\"{value}\"%")));
-            params.push(SqlValue::from(format!("%\"{key}\": \"{value}\"%")));
+            sql.push_str(
+                " AND (instr(IFNULL(metadata, ''), ?) > 0 \
+                 OR instr(IFNULL(metadata, ''), ?) > 0)",
+            );
+            params.push(SqlValue::from(format!("\"{key}\":\"{value}\"")));
+            params.push(SqlValue::from(format!("\"{key}\": \"{value}\"")));
         } else {
             // Bare key: presence check — match `"key":` anywhere in the JSON
-            let key = escape_like_pattern(filter);
-            sql.push_str(" AND metadata LIKE ? ESCAPE '\\'");
-            params.push(SqlValue::from(format!("%\"{key}\":%")));
+            sql.push_str(" AND instr(IFNULL(metadata, ''), ?) > 0");
+            params.push(SqlValue::from(format!("\"{filter}\":")));
         }
     }
 }
@@ -1598,6 +1600,10 @@ impl SqliteStorage {
             ("export_hashes", "issue_id"),
             ("blocked_issues_cache", "issue_id"),
             ("child_counters", "parent_id"),
+            ("close_metadata", "issue_id"),
+            ("gate_results", "issue_id"),
+            ("gate_waiters", "issue_id"),
+            ("interactions", "issue_id"),
         ];
         if !ALLOWED_PAIRS.contains(&(table, column)) {
             return Err(crate::error::BeadsError::Config(format!(
@@ -1643,6 +1649,10 @@ impl SqliteStorage {
             ("export_hashes", "issue_id"),
             ("blocked_issues_cache", "issue_id"),
             ("child_counters", "parent_id"),
+            ("close_metadata", "issue_id"),
+            ("gate_results", "issue_id"),
+            ("gate_waiters", "issue_id"),
+            ("interactions", "issue_id"),
         ];
 
         let mut violations = Vec::new();
@@ -3275,6 +3285,24 @@ impl SqliteStorage {
                     val.as_deref().map_or(SqlValue::null(), SqlValue::from),
                 );
             }
+            // Template flag — `is_template` is a `compute_content_hash` input,
+            // so it flows through the same updated_at/hash recompute below.
+            if let Some(is_template) = updates.is_template {
+                if issue.is_template != is_template {
+                    ctx.record_field_change(
+                        EventType::Updated,
+                        id,
+                        Some(issue.is_template.to_string()),
+                        Some(is_template.to_string()),
+                        Some("Template flag changed".to_string()),
+                    );
+                }
+                issue.is_template = is_template;
+                add_update(
+                    "is_template",
+                    SqlValue::from(i64::from(i32::from(is_template))),
+                );
+            }
             // Use empty string instead of NULL for bd compatibility
             if let Some(ref val) = updates.close_reason {
                 issue.close_reason.clone_from(val);
@@ -3372,7 +3400,10 @@ impl SqliteStorage {
                         .as_deref()
                         .filter(|actor| !actor.is_empty())
                 {
-                    where_clause.push_str(" OR assignee = ?");
+                    // TRIM matches the pre-check above, which compares the
+                    // *trimmed* assignee — an exact `assignee = ?` here would
+                    // reject whitespace-padded assignees the pre-check accepted.
+                    where_clause.push_str(" OR TRIM(assignee) = ?");
                     params.push(SqlValue::from(claim_actor));
                 }
                 where_clause.push(')');
@@ -3553,6 +3584,25 @@ impl SqliteStorage {
                 "DELETE FROM child_counters WHERE parent_id = ?1",
                 &[SqlValue::from(id)],
             )?;
+            // FK CASCADE never fires here: `mutate()` runs with
+            // `PRAGMA foreign_keys = OFF`, so every issue_id-keyed relation
+            // must be deleted explicitly (mirrors `update_issue_id`). Tables
+            // are probed first so purge still works on pre-v9/v12/v17 layouts.
+            for table in [
+                "close_metadata",
+                "gate_results",
+                "gate_waiters",
+                "interactions",
+            ] {
+                if !crate::storage::schema::table_exists(&conn, table) {
+                    continue;
+                }
+                db::exec_with(
+                    &conn,
+                    &format!("DELETE FROM {table} WHERE issue_id = ?1"),
+                    &[SqlValue::from(id)],
+                )?;
+            }
             db::exec_with(
                 &conn,
                 "DELETE FROM issues WHERE id = ?1",
@@ -3658,9 +3708,12 @@ impl SqliteStorage {
                 )?;
             }
 
-            // Update text references in all other issues (word-bounded replacement)
+            // Update text references in all OTHER issues (word-bounded
+            // replacement). The renamed issue itself is excluded: its `id`
+            // is already `new_id` at this point, and the documented contract
+            // is "every other issue".
             let pattern = regex::Regex::new(&format!(r"\b{}\b", regex::escape(old_id))).unwrap();
-            Self::update_text_references_in_all_issues(conn, &pattern, new_id)?;
+            Self::update_text_references_in_all_issues(conn, &pattern, old_id, new_id, ctx)?;
 
             ctx.invalidate_cache();
             ctx.force_flush = true;
@@ -3673,19 +3726,28 @@ impl SqliteStorage {
     }
 
     /// Replace all occurrences of `pattern` (matching word-bounded old_id) in text
-    /// fields of every non-renamed issue.
+    /// fields of every issue other than the renamed one (whose id is already
+    /// `new_id` at this point).
+    ///
+    /// Each rewritten row also gets a fresh `updated_at`, a recomputed
+    /// `content_hash` (the text fields are hash inputs), a dirty mark, and an
+    /// audit event — previously the rewrite left all four stale.
     fn update_text_references_in_all_issues(
         conn: &Connection,
         pattern: &regex::Regex,
+        old_id: &str,
         new_id: &str,
+        ctx: &mut MutationContext,
     ) -> Result<()> {
         // We need to read all issues, check each text field, and update those that match.
-        // Use the Limited SELECT to avoid hydrating the full issue.
+        // Use the Limited SELECT to avoid hydrating the full issue. The
+        // renamed issue (id = new_id) is excluded per the "every OTHER issue"
+        // contract.
         let rows = db::query_rows_with(
             conn,
             "SELECT id, title, description, design, notes, acceptance_criteria
-             FROM issues WHERE 1=1",
-            &[],
+             FROM issues WHERE id != ?1",
+            &[SqlValue::from(new_id)],
         )?;
         let mut ids_to_update = Vec::new();
         let mut title_updates = Vec::new();
@@ -3775,20 +3837,46 @@ impl SqliteStorage {
         }
 
         // Batch update in a transaction
+        let now = Utc::now().to_rfc3339();
         for i in 0..ids_to_update.len() {
             db::exec_with(
                 &conn,
                 "UPDATE issues SET title = ?1, description = ?2, design = ?3,
-                 notes = ?4, acceptance_criteria = ?5 WHERE id = ?6",
+                 notes = ?4, acceptance_criteria = ?5, updated_at = ?7 WHERE id = ?6",
                 &[
-                    SqlValue::from_nullable(title_updates[i].clone()),
-                    SqlValue::from_nullable(desc_updates[i].clone()),
-                    SqlValue::from_nullable(design_updates[i].clone()),
-                    SqlValue::from_nullable(notes_updates[i].clone()),
-                    SqlValue::from_nullable(ac_updates[i].clone()),
+                    // Empty string instead of NULL — these columns are
+                    // NOT NULL DEFAULT '' (same convention as update_issue).
+                    SqlValue::from(title_updates[i].as_deref().unwrap_or("")),
+                    SqlValue::from(desc_updates[i].as_deref().unwrap_or("")),
+                    SqlValue::from(design_updates[i].as_deref().unwrap_or("")),
+                    SqlValue::from(notes_updates[i].as_deref().unwrap_or("")),
+                    SqlValue::from(ac_updates[i].as_deref().unwrap_or("")),
                     SqlValue::from(ids_to_update[i].clone()),
+                    SqlValue::from(now.as_str()),
                 ],
             )?;
+
+            // The text fields feed `content_hash`, so recompute it from the
+            // fully-updated row; then mark dirty and audit the rewrite.
+            if let Some(issue) = Self::get_issue_from_conn(conn, &ids_to_update[i])? {
+                let content_hash = issue.compute_content_hash();
+                db::exec_with(
+                    &conn,
+                    "UPDATE issues SET content_hash = ?1 WHERE id = ?2",
+                    &[
+                        SqlValue::from(content_hash),
+                        SqlValue::from(ids_to_update[i].clone()),
+                    ],
+                )?;
+            }
+            ctx.mark_dirty(&ids_to_update[i]);
+            ctx.record_event(
+                EventType::Updated,
+                &ids_to_update[i],
+                Some(format!(
+                    "Text references updated after issue ID rename {old_id} -> {new_id}"
+                )),
+            );
         }
 
         Ok(())
@@ -4306,13 +4394,19 @@ impl SqliteStorage {
         let mut issues = Vec::with_capacity(limit);
 
         for priority in Priority::CRITICAL.0..=Priority::BACKLOG.0 {
-            let remaining = limit.saturating_sub(issues.len());
-            if remaining == 0 {
-                break;
-            }
+            // Lenient parsing can drop corrupt rows, so a single `LIMIT
+            // remaining` window can under-fill the page. Page through the
+            // band with OFFSET until `limit` valid issues are collected or
+            // the band is exhausted (a short page means exhaustion).
+            let mut band_offset = 0usize;
+            loop {
+                let still_needed = limit.saturating_sub(issues.len());
+                if still_needed == 0 {
+                    break;
+                }
 
-            let sql = format!(
-                r"SELECT id, content_hash, title, description, design, acceptance_criteria, notes,
+                let sql = format!(
+                    r"SELECT id, content_hash, title, description, design, acceptance_criteria, notes,
                          status, priority, issue_type, assignee, owner, estimated_minutes,
                          created_at, created_by, updated_at, closed_at, close_reason, closed_by_session,
                          due_at, defer_until, external_ref, source_system, source_repo,
@@ -4324,18 +4418,40 @@ impl SqliteStorage {
                     AND (is_template = 0 OR is_template IS NULL)
                     AND priority = ?
                   ORDER BY created_at DESC, id ASC
-                  LIMIT {remaining}"
-            );
-            let rows =
-                db::query_rows_with(&self.conn(), &sql, &[SqlValue::from(i64::from(priority))])?;
-            for row in &rows {
-                if let Some(issue) = self.parse_row_lenient(
-                    row.as_slice(),
-                    "list_default_visible_limited_page",
-                    Self::issue_from_row,
-                ) {
-                    issues.push(issue);
+                  LIMIT ? OFFSET ?"
+                );
+                let rows = db::query_rows_with(
+                    &self.conn(),
+                    &sql,
+                    &[
+                        SqlValue::from(i64::from(priority)),
+                        SqlValue::from(i64::try_from(still_needed).unwrap_or(i64::MAX)),
+                        SqlValue::from(i64::try_from(band_offset).unwrap_or(i64::MAX)),
+                    ],
+                )?;
+                if rows.is_empty() {
+                    break;
                 }
+                band_offset += rows.len();
+                let page_len = rows.len();
+                for row in &rows {
+                    if let Some(issue) = self.parse_row_lenient(
+                        row.as_slice(),
+                        "list_default_visible_limited_page",
+                        Self::issue_from_row,
+                    ) {
+                        issues.push(issue);
+                    }
+                    if issues.len() == limit {
+                        break;
+                    }
+                }
+                if page_len < still_needed {
+                    break;
+                }
+            }
+            if issues.len() == limit {
+                break;
             }
         }
 
@@ -4447,55 +4563,75 @@ impl SqliteStorage {
     ) -> Result<Vec<Issue>> {
         let mut offset = filters.offset.unwrap_or(0);
         let mut issues = Vec::with_capacity(limit);
-        for priority in Priority::CRITICAL.0..=Priority::BACKLOG.0 {
-            let remaining = limit - issues.len();
-            if remaining == 0 {
-                break;
-            }
+        'bands: for priority in Priority::CRITICAL.0..=Priority::BACKLOG.0 {
+            // Lenient parsing can drop corrupt rows, so a single `LIMIT`
+            // window can under-fill the page. Page through the band with
+            // OFFSET until `limit` valid issues are collected or the band is
+            // exhausted; `offset` counts raw rows and carries across bands.
+            let mut band_offset = 0usize;
+            loop {
+                let still_needed = limit.saturating_sub(issues.len());
+                if still_needed == 0 {
+                    break 'bands;
+                }
 
-            // No `INDEXED BY` hint here. The obvious index for this query is the
-            // partial `idx_issues_list_active_order`, but C SQLite refuses the
-            // hint with "no query solution" -- a planner-level rejection at
-            // `prepare` time, before any row is read, so the query cannot run at
-            // all rather than merely running slowly. Measured against the
-            // bundled 3.53.2: dropping the hint makes the same statement prepare
-            // cleanly, and the planner still picks the partial index on its own
-            // because the WHERE clause matches its predicate exactly. Forcing an
-            // index buys nothing here and costs correctness.
-            let query_limit = remaining.saturating_add(offset);
-            let rows = db::query_rows_with(
-                &self.conn(),
-                "SELECT id, title, status, priority, issue_type, created_at, updated_at
+                // No `INDEXED BY` hint here. The obvious index for this query is the
+                // partial `idx_issues_list_active_order`, but C SQLite refuses the
+                // hint with "no query solution" -- a planner-level rejection at
+                // `prepare` time, before any row is read, so the query cannot run at
+                // all rather than merely running slowly. Measured against the
+                // bundled 3.53.2: dropping the hint makes the same statement prepare
+                // cleanly, and the planner still picks the partial index on its own
+                // because the WHERE clause matches its predicate exactly. Forcing an
+                // index buys nothing here and costs correctness.
+                let query_limit = still_needed.saturating_add(offset);
+                let rows = db::query_rows_with(
+                    &self.conn(),
+                    "SELECT id, title, status, priority, issue_type, created_at, updated_at
                  FROM issues
                  WHERE status NOT IN ('closed', 'tombstone')
                    AND (is_template = 0 OR is_template IS NULL)
                    AND priority = ?1
                  ORDER BY created_at DESC, id ASC
-                 LIMIT ?2",
-                &[
-                    SqlValue::from(i64::from(priority)),
-                    SqlValue::from(i64::try_from(query_limit).unwrap_or(i64::MAX)),
-                ],
-            )?;
+                 LIMIT ?2 OFFSET ?3",
+                    &[
+                        SqlValue::from(i64::from(priority)),
+                        SqlValue::from(i64::try_from(query_limit).unwrap_or(i64::MAX)),
+                        SqlValue::from(i64::try_from(band_offset).unwrap_or(i64::MAX)),
+                    ],
+                )?;
 
-            if offset >= rows.len() {
-                offset -= rows.len();
-                continue;
-            }
-
-            for row in rows.iter().skip(offset) {
-                if issues.len() == limit {
+                if rows.is_empty() {
                     break;
                 }
-                if let Some(issue) = self.parse_row_lenient(
-                    row,
-                    "command_summary_issue_from_row",
-                    Self::command_summary_issue_from_row,
-                ) {
-                    issues.push(issue);
+                band_offset += rows.len();
+                let page_len = rows.len();
+
+                // Consume the global offset first: the first `offset` raw rows
+                // of the result stream are skipped before collecting issues.
+                if offset >= page_len {
+                    offset -= page_len;
+                    continue;
+                }
+                let start = offset;
+                offset = 0;
+
+                for row in rows.iter().skip(start) {
+                    if issues.len() == limit {
+                        break;
+                    }
+                    if let Some(issue) = self.parse_row_lenient(
+                        row,
+                        "command_summary_issue_from_row",
+                        Self::command_summary_issue_from_row,
+                    ) {
+                        issues.push(issue);
+                    }
+                }
+                if page_len < query_limit {
+                    break;
                 }
             }
-            offset = 0;
         }
         Ok(issues)
     }
@@ -4534,7 +4670,10 @@ impl SqliteStorage {
             || filters.updated_after.is_some()
             || filters.sort.as_deref() != Some("updated_at")
             || !filters.reverse;
-        if unsupported_filter || filters.has_list_pushdown_filters() {
+        if unsupported_filter
+            || filters.has_list_pushdown_filters()
+            || filters.has_lean_unsupported_filters()
+        {
             return self.list_issues(filters);
         }
 
@@ -4634,7 +4773,10 @@ impl SqliteStorage {
             || filters.offset.is_some()
             || filters.sort.is_some()
             || filters.reverse;
-        if unsupported_filter || filters.has_list_pushdown_filters() {
+        if unsupported_filter
+            || filters.has_list_pushdown_filters()
+            || filters.has_lean_unsupported_filters()
+        {
             return self.list_issues(filters);
         }
 
@@ -4740,7 +4882,10 @@ impl SqliteStorage {
             || filters.offset.is_some()
             || filters.sort.is_some()
             || filters.reverse;
-        if unsupported_filter || filters.has_list_pushdown_filters() {
+        if unsupported_filter
+            || filters.has_list_pushdown_filters()
+            || filters.has_lean_unsupported_filters()
+        {
             return self.list_issues(filters);
         }
 
@@ -4809,7 +4954,10 @@ impl SqliteStorage {
             || filters.offset.is_some()
             || filters.sort.is_some()
             || filters.reverse;
-        if unsupported_filter || filters.has_list_pushdown_filters() {
+        if unsupported_filter
+            || filters.has_list_pushdown_filters()
+            || filters.has_lean_unsupported_filters()
+        {
             return self.list_issues(filters);
         }
 
@@ -5641,13 +5789,14 @@ impl SqliteStorage {
             params.push(SqlValue::from(ts.to_rfc3339()));
         }
 
-        sql.push_str(
-            " AND (instr(lower(title), ?) > 0 OR instr(lower(description), ?) > 0 OR instr(lower(id), ?) > 0)",
-        );
-        let needle = trimmed.to_ascii_lowercase();
-        params.push(SqlValue::from(needle.as_str()));
-        params.push(SqlValue::from(needle.as_str()));
-        params.push(SqlValue::from(needle));
+        // Same predicate as `list_issues_matching_text` / `br search`:
+        // id, title, description, design, acceptance_criteria, notes,
+        // created_by, and labels (FTS5 when available, instr() superset
+        // otherwise). The previous hand-rolled clause only covered
+        // title/description/id, so `search_issues` silently missed matches
+        // the CLI search surface reports.
+        let fts_available = search_fts_available(self.conn());
+        append_issue_text_match_filter(&mut sql, &mut params, trimmed, fts_available);
 
         if let Some(ref sort_field) = filters.sort {
             let order = if filters.reverse { "DESC" } else { "ASC" };
@@ -5724,14 +5873,13 @@ impl SqliteStorage {
         } else {
             "status NOT IN ('closed', 'tombstone', 'deferred')"
         };
-        let needle = query.to_ascii_lowercase();
-        if !self.search_default_visible_has_match(status_filter, &needle)? {
+        if !self.search_default_visible_has_match(status_filter, query)? {
             return Ok(Vec::new());
         }
 
         let mut issues = self.search_default_visible_priority_window(
             status_filter,
-            &needle,
+            query,
             projection,
             "priority = ?",
             Priority::CRITICAL.0,
@@ -5743,7 +5891,7 @@ impl SqliteStorage {
         if remaining > 0 {
             issues.extend(self.search_default_visible_priority_window(
                 status_filter,
-                &needle,
+                query,
                 projection,
                 "priority > ?",
                 Priority::CRITICAL.0,
@@ -5755,23 +5903,17 @@ impl SqliteStorage {
         Ok(issues)
     }
 
-    fn search_default_visible_has_match(&self, status_filter: &str, needle: &str) -> Result<bool> {
-        let sql = format!(
+    fn search_default_visible_has_match(&self, status_filter: &str, query: &str) -> Result<bool> {
+        let mut sql = format!(
             "SELECT 1 FROM issues
              WHERE {status_filter}
-               AND (is_template = 0 OR is_template IS NULL)
-               AND (instr(lower(title), ?) > 0 OR instr(lower(description), ?) > 0 OR instr(lower(id), ?) > 0)
-             LIMIT 1"
+               AND (is_template = 0 OR is_template IS NULL)"
         );
-        let rows = db::query_rows_with(
-            &self.conn(),
-            &sql,
-            &[
-                SqlValue::from(needle),
-                SqlValue::from(needle),
-                SqlValue::from(needle),
-            ],
-        )?;
+        let mut params = Vec::new();
+        let fts_available = search_fts_available(self.conn());
+        append_issue_text_match_filter(&mut sql, &mut params, query, fts_available);
+        sql.push_str(" LIMIT 1");
+        let rows = db::query_rows_with(&self.conn(), &sql, &params)?;
         Ok(!rows.is_empty())
     }
 
@@ -5779,33 +5921,25 @@ impl SqliteStorage {
     fn search_default_visible_priority_window(
         &self,
         status_filter: &str,
-        needle: &str,
+        query: &str,
         projection: SearchIssueProjection,
         priority_predicate: &str,
         priority_value: i32,
         order_by: &str,
         limit: usize,
     ) -> Result<Vec<Issue>> {
-        let sql = format!(
+        let mut sql = format!(
             r"{}
               AND {status_filter}
               AND (is_template = 0 OR is_template IS NULL)
-              AND {priority_predicate}
-              AND (instr(lower(title), ?) > 0 OR instr(lower(description), ?) > 0 OR instr(lower(id), ?) > 0)
-              ORDER BY {order_by}
-              LIMIT {limit}",
+              AND {priority_predicate}",
             projection.select_clause()
         );
-        let rows = db::query_rows_with(
-            &self.conn(),
-            &sql,
-            &[
-                SqlValue::from(i64::from(priority_value)),
-                SqlValue::from(needle),
-                SqlValue::from(needle),
-                SqlValue::from(needle),
-            ],
-        )?;
+        let mut params = vec![SqlValue::from(i64::from(priority_value))];
+        let fts_available = search_fts_available(self.conn());
+        append_issue_text_match_filter(&mut sql, &mut params, query, fts_available);
+        let _ = write!(sql, " ORDER BY {order_by} LIMIT {limit}");
+        let rows = db::query_rows_with(&self.conn(), &sql, &params)?;
         let mut issues = Vec::with_capacity(rows.len());
         for row in &rows {
             if let Some(issue) =
@@ -7238,10 +7372,7 @@ impl SqliteStorage {
         db::exec_with(
             &conn,
             "INSERT INTO blocked_issues_cache (issue_id, blocked_by, blocked_at) VALUES (?1, ?2, CURRENT_TIMESTAMP)",
-            &[
-                SqlValue::from(issue_id),
-                SqlValue::from(blockers_json),
-            ],
+            &[SqlValue::from(issue_id), SqlValue::from(blockers_json)],
         )?;
         Ok(())
     }
@@ -10938,27 +11069,21 @@ impl SqliteStorage {
 
     /// Set or clear the `is_template` flag on an issue.
     ///
+    /// Routes through [`SqliteStorage::update_issue`] so the write gets the
+    /// full mutation treatment: `content_hash` recompute (`is_template` is a
+    /// hash input), `updated_at` bump, dirty mark, cache invalidation, and an
+    /// audit event. The previous raw `UPDATE` skipped all of those.
+    ///
     /// # Errors
     ///
     /// Returns an error if the issue does not exist or the database update fails.
     pub fn set_issue_template_flag(&mut self, issue_id: &str, is_template: bool) -> Result<()> {
-        self.with_write_transaction(|storage| {
-            let rows = db::exec_with(
-                &storage.conn(),
-                "UPDATE issues SET is_template = ?1, updated_at = ?2 WHERE id = ?3",
-                &[
-                    SqlValue::from(if is_template { 1_i32 } else { 0_i32 }),
-                    SqlValue::from(Utc::now().to_rfc3339().as_str()),
-                    SqlValue::from(issue_id),
-                ],
-            )?;
-            if rows == 0 {
-                return Err(BeadsError::IssueNotFound {
-                    id: issue_id.to_string(),
-                });
-            }
-            Ok(())
-        })
+        let updates = IssueUpdate {
+            is_template: Some(is_template),
+            ..IssueUpdate::default()
+        };
+        self.update_issue(issue_id, &updates, "system")?;
+        Ok(())
     }
 
     /// Set a metadata value using an internal write transaction.
@@ -11962,6 +12087,25 @@ impl ListFilters {
             || self.notes_contains.is_some()
             || self.overdue_only
     }
+
+    /// True when any filter the lean `*_for_command_output` builders do not
+    /// implement is set (`ids`, `external_ref`, `owner`, `pinned`,
+    /// `mol_type`, `created_*`, `metadata_filters`). Those paths must fall
+    /// back to `list_issues` so the predicates are actually applied —
+    /// silently ignoring them returns wrong rows.
+    pub(crate) fn has_lean_unsupported_filters(&self) -> bool {
+        self.ids.as_ref().is_some_and(|ids| !ids.is_empty())
+            || self.external_ref.is_some()
+            || self.owner.is_some()
+            || self.pinned.is_some()
+            || self.mol_type.is_some()
+            || self.created_before.is_some()
+            || self.created_after.is_some()
+            || self
+                .metadata_filters
+                .as_ref()
+                .is_some_and(|mf| !mf.is_empty())
+    }
 }
 
 impl Default for ListFilters {
@@ -12124,6 +12268,7 @@ impl IssueUpdate {
             && self.deleted_by.is_none()
             && self.delete_reason.is_none()
             && !self.expect_unassigned
+            && self.is_template.is_none()
             && self.metadata.is_none()
     }
 }
@@ -16589,6 +16734,178 @@ mod tests {
         .and_then(SqlValue::as_integer)
         .unwrap_or(0);
         assert_eq!(event_count, 0);
+    }
+
+    #[test]
+    fn test_purge_issue_removes_gate_close_and_interaction_rows() {
+        // Regression: purge_issue ran with PRAGMA foreign_keys = OFF, so the
+        // ON DELETE CASCADE on close_metadata/gate_results/gate_waiters never
+        // fired and interactions.issue_id has no FK at all — every purge
+        // orphaned those rows.
+        let mut storage = SqliteStorage::open_memory().unwrap();
+        let t1 = Utc.with_ymd_and_hms(2025, 6, 1, 0, 0, 0).unwrap();
+
+        let issue = make_issue("bd-p2", "Purge relations", Status::Open, 2, None, t1, None);
+        storage.create_issue(&issue, "tester").unwrap();
+
+        for sql in [
+            "INSERT INTO close_metadata (issue_id) VALUES ('bd-p2')",
+            "INSERT INTO gate_results (issue_id, gate, provider, passed) VALUES ('bd-p2', 'g', 'p', 1)",
+            "INSERT INTO gate_waiters (issue_id, waiter) VALUES ('bd-p2', 'w1')",
+            "INSERT INTO interactions (id, kind, created_at, issue_id) VALUES ('i1', 'command', '2025-01-01T00:00:00Z', 'bd-p2')",
+        ] {
+            storage.execute_raw(sql).unwrap();
+        }
+
+        storage.purge_issue("bd-p2", "tester").unwrap();
+
+        for table in [
+            "close_metadata",
+            "gate_results",
+            "gate_waiters",
+            "interactions",
+        ] {
+            let count = db::query_row_with(
+                &storage.conn(),
+                &format!("SELECT COUNT(*) FROM {table} WHERE issue_id = 'bd-p2'"),
+                &[],
+            )
+            .unwrap()
+            .as_ref()
+            .and_then(|r| r.first())
+            .and_then(SqlValue::as_integer)
+            .unwrap_or(0);
+            assert_eq!(count, 0, "{table} should have no rows for purged issue");
+        }
+        assert_eq!(
+            storage.missing_issue_references().unwrap().len(),
+            0,
+            "purge must not leave orphaned issue references"
+        );
+    }
+
+    #[test]
+    fn test_update_issue_id_rewrites_text_with_hash_dirty_and_event() {
+        // Regression: the text-reference rewrite updated title/description/
+        // design/notes/acceptance_criteria but left content_hash, updated_at,
+        // dirty flags, and the audit log stale — and it rewrote the renamed
+        // issue's own fields even though the contract is "every OTHER issue".
+        let mut storage = SqliteStorage::open_memory().unwrap();
+        let t1 = Utc.with_ymd_and_hms(2025, 6, 1, 0, 0, 0).unwrap();
+
+        let mut renamed = make_issue("bd-old1", "Old", Status::Open, 2, None, t1, None);
+        renamed.description = Some("self reference to bd-old1".to_string());
+        storage.create_issue(&renamed, "tester").unwrap();
+
+        let mut other = make_issue(
+            "bd-ref1",
+            "Refs bd-old1 here",
+            Status::Open,
+            2,
+            None,
+            t1,
+            None,
+        );
+        other.description = Some("blocked by bd-old1".to_string());
+        storage.create_issue(&other, "tester").unwrap();
+        storage.clear_dirty_flags(&["bd-ref1".to_string()]).unwrap();
+
+        let before = storage.get_issue("bd-ref1").unwrap().unwrap();
+        let before_hash = before.content_hash.clone();
+        let before_updated = before.updated_at;
+
+        storage
+            .update_issue_id("bd-old1", "bd-new1", "tester")
+            .unwrap();
+
+        let after = storage.get_issue("bd-ref1").unwrap().unwrap();
+        assert_eq!(
+            after.description.as_deref(),
+            Some("blocked by bd-new1"),
+            "text reference should be rewritten"
+        );
+        assert_ne!(
+            after.content_hash, before_hash,
+            "content_hash must be recomputed after text rewrite"
+        );
+        assert_eq!(
+            after.content_hash.as_deref(),
+            Some(crate::util::content_hash(&after).as_str()),
+            "stored hash must match recomputation"
+        );
+        assert!(
+            after.updated_at > before_updated,
+            "updated_at must be bumped by the rewrite"
+        );
+        assert!(
+            storage
+                .get_dirty_issue_ids()
+                .unwrap()
+                .contains(&"bd-ref1".to_string()),
+            "rewritten issue must be marked dirty for re-export"
+        );
+        assert!(
+            storage
+                .get_events("bd-ref1", 10)
+                .unwrap()
+                .iter()
+                .any(|event| event.event_type == EventType::Updated),
+            "rewrite must emit an audit event"
+        );
+
+        // The renamed issue itself is excluded from the text rewrite.
+        let renamed_after = storage.get_issue("bd-new1").unwrap().unwrap();
+        assert_eq!(
+            renamed_after.description.as_deref(),
+            Some("self reference to bd-old1"),
+            "renamed issue's own text must not be rewritten"
+        );
+    }
+
+    #[test]
+    fn test_set_issue_template_flag_recomputes_hash_and_marks_dirty() {
+        // Regression: set_issue_template_flag wrote is_template with a raw
+        // UPDATE — no content_hash recompute (is_template is a hash input),
+        // no dirty mark, no cache invalidation, no event.
+        let mut storage = SqliteStorage::open_memory().unwrap();
+        let t1 = Utc.with_ymd_and_hms(2025, 6, 1, 0, 0, 0).unwrap();
+
+        let issue = make_issue("bd-t1", "Template me", Status::Open, 2, None, t1, None);
+        storage.create_issue(&issue, "tester").unwrap();
+        storage.clear_dirty_flags(&["bd-t1".to_string()]).unwrap();
+
+        let before = storage.get_issue("bd-t1").unwrap().unwrap();
+        let before_hash = before.content_hash.clone();
+
+        storage.set_issue_template_flag("bd-t1", true).unwrap();
+
+        let after = storage.get_issue("bd-t1").unwrap().unwrap();
+        assert!(after.is_template);
+        assert_ne!(after.content_hash, before_hash);
+        assert_eq!(
+            after.content_hash.as_deref(),
+            Some(crate::util::content_hash(&after).as_str())
+        );
+        assert!(
+            storage
+                .get_dirty_issue_ids()
+                .unwrap()
+                .contains(&"bd-t1".to_string()),
+            "template flag change must mark the issue dirty"
+        );
+
+        // IssueUpdate::is_template now flows through update_issue as well.
+        storage
+            .update_issue(
+                "bd-t1",
+                &IssueUpdate {
+                    is_template: Some(false),
+                    ..IssueUpdate::default()
+                },
+                "tester",
+            )
+            .unwrap();
+        assert!(!storage.get_issue("bd-t1").unwrap().unwrap().is_template);
     }
 
     #[test]
@@ -25996,6 +26313,38 @@ mod tests {
         let results = storage.list_issues(&filters).unwrap();
         assert_eq!(results.len(), 1, "should match both env=prod AND tier=gold");
         assert_eq!(results[0].id, "br-mm1");
+    }
+
+    #[test]
+    fn metadata_filter_is_case_sensitive() {
+        // Regression: the LIKE-based predicate was case-insensitive, so
+        // `env=prod` falsely matched `"ENV":"PROD"`.
+        use crate::storage::ListFilters;
+        let mut storage = SqliteStorage::open_memory().unwrap();
+        let now = Utc::now();
+        let mut issue = make_issue("br-mc1", "Upper meta", Status::Open, 2, None, now, None);
+        issue.metadata =
+            Some(serde_json::json!({"ENV": "PROD", "Region": "us-east-1"}).to_string());
+        storage.create_issue(&issue, "tester").unwrap();
+        let mut issue2 = make_issue("br-mc2", "Exact meta", Status::Open, 2, None, now, None);
+        issue2.metadata = Some(serde_json::json!({"env": "prod"}).to_string());
+        storage.create_issue(&issue2, "tester").unwrap();
+
+        let filters = ListFilters {
+            metadata_filters: Some(vec!["env=prod".to_string()]),
+            ..Default::default()
+        };
+        let results = storage.list_issues(&filters).unwrap();
+        assert_eq!(results.len(), 1, "only exact-case key/value should match");
+        assert_eq!(results[0].id, "br-mc2");
+
+        // A value that merely contains the needle as a substring must not match.
+        let mut issue3 = make_issue("br-mc3", "Substring meta", Status::Open, 2, None, now, None);
+        issue3.metadata = Some(serde_json::json!({"env": "production"}).to_string());
+        storage.create_issue(&issue3, "tester").unwrap();
+        let results = storage.list_issues(&filters).unwrap();
+        assert_eq!(results.len(), 1, "substring values must not match");
+        assert_eq!(results[0].id, "br-mc2");
     }
 
     #[test]

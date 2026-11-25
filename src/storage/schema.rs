@@ -390,7 +390,8 @@ pub const SCHEMA_SQL: &str = r"
     );
 ";
 
-/// FTS5 search index DDL (beads_rust-rsd8c), applied alongside [`SCHEMA_SQL`].
+/// FTS5 search index DDL for `issues` (beads_rust-rsd8c), applied alongside
+/// [`SCHEMA_SQL`] together with [`SEARCH_FTS_LABELS_SCHEMA_SQL`].
 ///
 /// `br search` / `list --text` previously evaluated `instr(lower(col), ?)`
 /// across seven issue columns plus a correlated `EXISTS` on `labels` for
@@ -413,7 +414,12 @@ pub const SCHEMA_SQL: &str = r"
 /// - Orphan rows (issue deleted without its trigger firing, e.g. FK cascade
 ///   edge cases or `DROP TABLE`) are harmless: every query joins back to
 ///   `issues`/`labels`, so stale ids/rowids simply never match.
-pub(crate) const SEARCH_FTS_SCHEMA_SQL: &str = r"
+///
+/// The issues and labels halves are separate constants so the v22 migration
+/// can apply each only when its base table (and columns) actually exist —
+/// `CREATE TRIGGER ... ON <table>` fails with "no such table"/"no such
+/// column" on legacy or minimal layouts reached via `run_migrations_atomic`.
+pub(crate) const SEARCH_FTS_ISSUES_SCHEMA_SQL: &str = r"
     CREATE VIRTUAL TABLE IF NOT EXISTS issues_fts USING fts5(
         id,
         title,
@@ -422,13 +428,6 @@ pub(crate) const SEARCH_FTS_SCHEMA_SQL: &str = r"
         acceptance_criteria,
         notes,
         created_by,
-        nonascii UNINDEXED,
-        tokenize = 'trigram'
-    );
-
-    CREATE VIRTUAL TABLE IF NOT EXISTS labels_fts USING fts5(
-        label,
-        issue_id UNINDEXED,
         nonascii UNINDEXED,
         tokenize = 'trigram'
     );
@@ -477,6 +476,18 @@ pub(crate) const SEARCH_FTS_SCHEMA_SQL: &str = r"
             THEN 1 ELSE 0 END
         );
     END;
+";
+
+/// FTS5 search index DDL for `labels` — the labels half of the search index,
+/// split out from [`SEARCH_FTS_ISSUES_SCHEMA_SQL`] so migrations can skip it
+/// on databases that predate the `labels` table.
+pub(crate) const SEARCH_FTS_LABELS_SCHEMA_SQL: &str = r"
+    CREATE VIRTUAL TABLE IF NOT EXISTS labels_fts USING fts5(
+        label,
+        issue_id UNINDEXED,
+        nonascii UNINDEXED,
+        tokenize = 'trigram'
+    );
 
     CREATE TRIGGER IF NOT EXISTS labels_fts_ai AFTER INSERT ON labels BEGIN
         INSERT OR REPLACE INTO labels_fts(rowid, label, issue_id, nonascii)
@@ -505,8 +516,8 @@ pub(crate) const SEARCH_FTS_SCHEMA_SQL: &str = r"
 
 /// SQL that repopulates `issues_fts` from `issues`. Used by the v22
 /// migration for databases that predate the index. Must stay
-/// column-for-column in sync with [`SEARCH_FTS_SCHEMA_SQL`]'s `nonascii`
-/// expressions — the same "UTF-8 byte length != character length" test the
+/// column-for-column in sync with [`SEARCH_FTS_ISSUES_SCHEMA_SQL`]'s
+/// `nonascii` expressions — the same "UTF-8 byte length != character length" test the
 /// old `instr()` predicate used to keep non-ASCII rows as candidates.
 const SEARCH_FTS_POPULATE_ISSUES_SQL: &str = r"
     INSERT OR REPLACE INTO issues_fts(
@@ -536,6 +547,18 @@ const SEARCH_FTS_POPULATE_LABELS_SQL: &str = r"
         THEN 1 ELSE 0 END
     FROM labels;
 ";
+
+/// Columns the `issues_fts` triggers reference; the v22 migration applies the
+/// FTS DDL only when the base table carries all of them.
+const ISSUE_FTS_COLUMNS: &[&str] = &[
+    "id",
+    "title",
+    "description",
+    "design",
+    "acceptance_criteria",
+    "notes",
+    "created_by",
+];
 
 /// Run a query and collect every row as owned column values.
 ///
@@ -607,7 +630,10 @@ pub fn apply_schema(conn: &Connection) -> Result<()> {
     // the database without the index — the same DDL reaching a DB that genuinely lacks
     // the column is a real fault, not one to absorb.
     conn.execute_batch(SCHEMA_SQL).map_err(db_err)?;
-    conn.execute_batch(SEARCH_FTS_SCHEMA_SQL).map_err(db_err)?;
+    conn.execute_batch(SEARCH_FTS_ISSUES_SCHEMA_SQL)
+        .map_err(db_err)?;
+    conn.execute_batch(SEARCH_FTS_LABELS_SCHEMA_SQL)
+        .map_err(db_err)?;
 
     if is_fresh {
         // Fresh database: SCHEMA_SQL already created everything at the
@@ -731,7 +757,10 @@ pub(crate) fn apply_runtime_compatible_schema(conn: &Connection) -> Result<()> {
     // The table layouts are already safe to operate on, so we can skip the
     // heavier pre-schema rebuilds and just restore any missing canonical DDL.
     conn.execute_batch(SCHEMA_SQL).map_err(db_err)?;
-    conn.execute_batch(SEARCH_FTS_SCHEMA_SQL).map_err(db_err)?;
+    conn.execute_batch(SEARCH_FTS_ISSUES_SCHEMA_SQL)
+        .map_err(db_err)?;
+    conn.execute_batch(SEARCH_FTS_LABELS_SCHEMA_SQL)
+        .map_err(db_err)?;
     run_migrations(conn, false)?;
     set_pragma(
         conn,
@@ -1985,19 +2014,34 @@ fn run_migrations(conn: &Connection, issues_rebuilt: bool) -> Result<()> {
 
     // Migration v21 -> v22 (beads_rust-rsd8c): FTS5 trigram search indexes.
     //
-    // `SEARCH_FTS_SCHEMA_SQL` is normally applied by `apply_schema` before
+    // `SEARCH_FTS_*_SCHEMA_SQL` is normally applied by `apply_schema` before
     // this runs, but `run_migrations_atomic` (the doctor DbMigrate
     // chokepoint) reaches `run_migrations` without it — so the DDL is
     // re-asserted here. Both statements are fully idempotent
     // (`IF NOT EXISTS`), and the populate uses `INSERT OR REPLACE` so a
     // retried or racing migration cannot fail on duplicate fts rowids.
+    //
+    // Each half is applied only when its base table exists *and* carries the
+    // columns its triggers reference: `CREATE TRIGGER ... ON <table>` fails
+    // with "no such table"/"no such column" on legacy or minimal layouts
+    // (e.g. databases predating `labels`, or test fixtures with a reduced
+    // `issues` table) reached through `run_migrations_atomic`.
     if user_version < 22 {
         tracing::info!("Migrating database to schema version 22 (FTS5 search indexes)");
-        conn.execute_batch(SEARCH_FTS_SCHEMA_SQL)?;
-        if table_exists(conn, "issues") {
+        if table_exists(conn, "issues")
+            && ISSUE_FTS_COLUMNS
+                .iter()
+                .all(|column| column_exists(conn, "issues", column))
+        {
+            conn.execute_batch(SEARCH_FTS_ISSUES_SCHEMA_SQL)?;
             conn.execute_batch(SEARCH_FTS_POPULATE_ISSUES_SQL)?;
         }
-        if table_exists(conn, "labels") {
+        if table_exists(conn, "labels")
+            && ["issue_id", "label"]
+                .iter()
+                .all(|column| column_exists(conn, "labels", column))
+        {
+            conn.execute_batch(SEARCH_FTS_LABELS_SCHEMA_SQL)?;
             conn.execute_batch(SEARCH_FTS_POPULATE_LABELS_SQL)?;
         }
     }
@@ -2113,7 +2157,7 @@ fn run_migrations(conn: &Connection, issues_rebuilt: bool) -> Result<()> {
     // where run_migrations is called multiple times (fresh + runtime-compatible).
     if table_exists(conn, "schema_migration_hashes") {
         let combined_sql = format!(
-            "{SCHEMA_SQL}\n{SEARCH_FTS_SCHEMA_SQL}\n{CURRENT_SCHEMA_VERSION}"
+            "{SCHEMA_SQL}\n{SEARCH_FTS_ISSUES_SCHEMA_SQL}\n{SEARCH_FTS_LABELS_SCHEMA_SQL}\n{CURRENT_SCHEMA_VERSION}"
         );
         record_migration_hash(conn, CURRENT_SCHEMA_VERSION, &combined_sql)?;
     }
