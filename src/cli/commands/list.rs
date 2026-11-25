@@ -73,6 +73,7 @@ fn execute_inner(
 
     // Build filter from args
     let (mut filters, predicate) = build_filters(args)?;
+    validate_priority_bounds(args.priority_min, args.priority_max)?;
     let client_filters = needs_client_filters(args);
 
     // Determine output format early so we know whether to run a count query.
@@ -766,9 +767,10 @@ fn needs_client_filters(args: &ListArgs) -> bool {
     // client path.
     args.desc_contains.is_some()
         || args.notes_contains.is_some()
-        || args.id.iter().any(|id| {
-            id.contains('*') && id.contains(['?', '[', ']'])
-        })
+        || args
+            .id
+            .iter()
+            .any(|id| id.contains('*') && id.contains(['?', '[', ']']))
 }
 
 fn should_use_full_relation_scan(
