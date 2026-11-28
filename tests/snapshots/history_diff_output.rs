@@ -12,7 +12,7 @@ use std::fs;
 //
 // Review the text diff and JSON summary snapshots together. The text diff is
 // the detailed human artifact; the JSON summary is the concise machine surface.
-const HISTORY_BACKUP_NAME: &str = "issues.v0.1.0.20260401_000000_000000.jsonl";
+const HISTORY_BACKUP_NAME: &str = "issues.20260401_000000_000000.jsonl";
 const HISTORY_BACKUP_JSONL: &str = r#"{"id":"bd-history-alpha","title":"Implement sync planner","description":"Initial planner accepts JSONL exports","status":"open","priority":2,"issue_type":"task","created_at":"2026-04-01T00:00:00Z","created_by":"fixture","updated_at":"2026-04-01T00:00:00Z","source_repo":".","labels":["sync"]}
 {"id":"bd-history-beta","title":"Fix CLI rendering","description":"Plain output drops one column","status":"open","priority":1,"issue_type":"bug","created_at":"2026-04-01T00:10:00Z","created_by":"fixture","updated_at":"2026-04-01T00:10:00Z","source_repo":".","labels":["cli"]}
 {"id":"bd-history-gamma","title":"Wire dependency graph","description":"Graph waits for the sync planner","status":"open","priority":2,"issue_type":"task","created_at":"2026-04-01T00:20:00Z","created_by":"fixture","updated_at":"2026-04-01T00:20:00Z","source_repo":".","labels":["graph"],"dependencies":[{"issue_id":"bd-history-gamma","depends_on_id":"bd-history-alpha","type":"blocks","created_at":"2026-04-01T00:20:00Z","created_by":"fixture","metadata":"{}","thread_id":""}]}

@@ -2536,7 +2536,15 @@ fn copy_database_family_to_directory(db_path: &Path, destination_dir: &Path) -> 
         .unwrap_or_else(|| std::ffi::OsStr::new(DEFAULT_DB_FILENAME));
     let snapshot_db_path = destination_dir.join(snapshot_db_name);
 
+    // The `-shm` wal-index is skipped: it is memory-mapped by live SQLite
+    // connections and cannot be copied on Windows while another `br` holds
+    // the database (os error 33). It is a derived artifact — SQLite rebuilds
+    // it from the `-wal` on open, so the snapshot stays consistent without it.
+    let shm_path = PathBuf::from(format!("{}-shm", db_path.to_string_lossy()));
     for original in database_family_paths(db_path) {
+        if original == shm_path {
+            continue;
+        }
         match fs::symlink_metadata(&original) {
             Ok(metadata) if metadata.file_type().is_symlink() => {
                 return Err(BeadsError::Config(format!(

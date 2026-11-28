@@ -665,6 +665,39 @@ fn serialize_unset_as_empty<S: serde::Serializer>(serializer: S) -> Result<S::Ok
     serializer.serialize_str("")
 }
 
+/// Untagged `Custom(String)` matches `""` before the `Unset` unit variant can,
+/// so JSONL round-trips produced `Custom("")` where the DB holds `Unset`.
+/// Normalize the empty string back to `Unset` on deserialize.
+fn deserialize_mol_type<'de, D>(deserializer: D) -> Result<MolType, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    MolType::deserialize(deserializer).map(|v| match v {
+        MolType::Custom(ref s) if s.is_empty() => MolType::Unset,
+        other => other,
+    })
+}
+
+fn deserialize_work_type<'de, D>(deserializer: D) -> Result<WorkType, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    WorkType::deserialize(deserializer).map(|v| match v {
+        WorkType::Custom(ref s) if s.is_empty() => WorkType::Unset,
+        other => other,
+    })
+}
+
+fn deserialize_wisp_type<'de, D>(deserializer: D) -> Result<WispType, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    WispType::deserialize(deserializer).map(|v| match v {
+        WispType::Custom(ref s) if s.is_empty() => WispType::Unset,
+        other => other,
+    })
+}
+
 impl MolType {
     #[must_use]
     pub fn as_str(&self) -> &str {
@@ -1092,15 +1125,15 @@ pub struct Issue {
     pub is_template: bool,
 
     // Molecule type (swarm coordination)
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_mol_type")]
     pub mol_type: MolType,
 
     // Work type (assignment model)
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_work_type")]
     pub work_type: WorkType,
 
     // Wisp type (TTL-based compaction)
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_wisp_type")]
     pub wisp_type: WispType,
 
     // SpecId (project/component identifier)
